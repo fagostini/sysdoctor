@@ -1,11 +1,11 @@
 //! `sysdoctor tray`: StatusNotifierItem icon (KDE, Cinnamon via xapp-sn-watcher, XFCE; GNOME needs AppIndicator).
 use crate::finding::{xdg, Finding, Severity};
-use crate::watch::{key, open_in_terminal, recent_status, snooze, snoozed_until};
+use crate::watch::{key, open_gui_or_terminal, recent_status, snooze, snoozed_until};
 use std::collections::HashSet;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
@@ -142,21 +142,16 @@ fn item(label: impl Into<String>, enabled: bool, f: impl Fn(&mut SysTray) + Send
     StandardItem { label: label.into(), enabled, activate: Box::new(activate), ..Default::default() }.into()
 }
 
-/// The report window when built with it, else the report in a terminal.
-/// Decided at run time: the binary now at our path may be a rebuild without `gui`, which exits 2.
+/// The report window, else the report in a terminal.
 fn report() {
-    std::thread::spawn(|| {
-        let gui = crate::finding::exe().and_then(|exe| std::process::Command::new(exe).arg("gui").status());
-        if !gui.is_ok_and(|s| s.success()) {
-            open_in_terminal("check");
-        }
-    });
+    // own thread: the window or terminal stays open until the user closes it
+    std::thread::spawn(|| open_gui_or_terminal("check"));
 }
 
-fn terminal(args: &'static str) -> impl Fn(&mut SysTray) + Send + Sync + 'static {
-    // own thread: the terminal stays open until the user closes it
+/// Menu action: the report window (it has Run and Clean buttons), else `sysdoctor <args>` in a terminal.
+fn opener(args: &'static str) -> impl Fn(&mut SysTray) + Send + Sync + 'static {
     move |_| {
-        std::thread::spawn(move || open_in_terminal(args));
+        std::thread::spawn(move || open_gui_or_terminal(args));
     }
 }
 
@@ -201,8 +196,8 @@ impl ksni::Tray for SysTray {
         }
         m.push(MenuItem::Separator);
         m.push(item("Open full report", true, |_| report()));
-        m.push(item("Fix problems…", true, terminal("check --fix")));
-        m.push(item("Clean up (preview)", true, terminal("clean")));
+        m.push(item("Fix problems…", true, opener("check --fix")));
+        m.push(item("Clean up…", true, opener("clean")));
         m.push(item(if self.busy { "Checking…" } else { "Check now" }, !self.busy, |t| {
             let _ = t.refresh.send(());
         }));
@@ -238,8 +233,11 @@ pub fn run(checks: fn() -> (Vec<Finding>, Vec<Finding>)) -> io::Result<()> {
     let state = xdg("XDG_STATE_HOME", ".local/state").ok_or(io::ErrorKind::NotFound)?.join("sysdoctor");
     fs::create_dir_all(&state)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(state.join("tray.lock"))?;
-    let _lock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
+    let lock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
         .map_err(|_| io::Error::other("sysdoctor tray is already running"))?;
+    // our pid, for `tray --uninstall` to stop us; only trusted while the lock is held
+    lock.set_len(0)?;
+    (&*lock).write_all(std::process::id().to_string().as_bytes())?;
 
     let (tx, rx) = channel();
     let tray = SysTray { problems: vec![], ignored: 0, checked: None, busy: true, attention: false, blink: false, mono: false, dot: false, refresh: tx };
@@ -298,6 +296,29 @@ pub fn run(checks: fn() -> (Vec<Finding>, Vec<Finding>)) -> io::Result<()> {
 fn desktop_quote(s: &str) -> String {
     let arg = s.replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$");
     format!("\"{}\"", arg.replace('\\', "\\\\").replace('%', "%%"))
+}
+
+/// Stop the running tray (if any) and remove the login autostart entry.
+pub fn uninstall() -> io::Result<()> {
+    let state = xdg("XDG_STATE_HOME", ".local/state").ok_or(io::ErrorKind::NotFound)?.join("sysdoctor/tray.lock");
+    if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&state) {
+        // lock taken = nobody holds it = no tray running; else the pid in the file is the holder's
+        if let Err((f, _)) = nix::fcntl::Flock::lock(f, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+            let pid = fs::read_to_string(&state).ok().and_then(|s| s.trim().parse::<i32>().ok());
+            if let Some(pid) = pid.filter(|p| *p > 1) {
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM).map_err(io::Error::from)?;
+                println!("Stopped the running tray.");
+            }
+            drop(f);
+        }
+    }
+    let file = xdg("XDG_CONFIG_HOME", ".config").ok_or(io::ErrorKind::NotFound)?.join("autostart/sysdoctor-tray.desktop");
+    match fs::remove_file(&file) {
+        Ok(()) => println!("Removed {}", file.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 /// Start the tray at login (XDG autostart) and right now, detached from this terminal.

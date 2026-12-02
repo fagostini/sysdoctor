@@ -53,6 +53,9 @@ enum Cmd {
         /// Install and enable an hourly systemd user timer
         #[arg(long)]
         install: bool,
+        /// Disable and remove the timer
+        #[arg(long, conflicts_with_all = ["install", "snooze"])]
+        uninstall: bool,
         /// Silence notifications for this many hours (0 = resume)
         #[arg(long, value_name = "HOURS")]
         snooze: Option<u64>,
@@ -83,6 +86,9 @@ enum Cmd {
         /// Start it at every login (XDG autostart) and launch it now
         #[arg(long)]
         install: bool,
+        /// Stop it and remove it from login
+        #[arg(long, conflicts_with = "install")]
+        uninstall: bool,
     },
     /// Window with the full report, fix buttons and cleanup (needs the `gui` build feature)
     Gui,
@@ -249,8 +255,10 @@ fn main() -> ExitCode {
             watch::notify_interactive(urgency, title, body);
             ExitCode::SUCCESS
         }
-        Cmd::Watch { install, snooze } => {
-            let r = if install {
+        Cmd::Watch { install, uninstall, snooze } => {
+            let r = if uninstall {
+                watch::uninstall()
+            } else if install {
                 watch::install()
             } else if let Some(h) = snooze {
                 watch::snooze(h)
@@ -317,8 +325,14 @@ fn main() -> ExitCode {
         Cmd::Gui => ExitCode::from(gui::run(checks, cleanups) as u8),
         #[cfg(not(feature = "gui"))]
         Cmd::Gui => fail("gui", "built without the `gui` feature; reinstall with `cargo install --path . --features gui`"),
-        Cmd::Tray { install } => {
-            let r = if install { tray::install() } else { tray::run(checks) };
+        Cmd::Tray { install, uninstall } => {
+            let r = if uninstall {
+                tray::uninstall()
+            } else if install {
+                tray::install()
+            } else {
+                tray::run(checks)
+            };
             r.map_or_else(|e| fail("tray", e), |_| ExitCode::SUCCESS)
         }
         Cmd::Completions { shell } => {

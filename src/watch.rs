@@ -83,7 +83,17 @@ pub fn notify_interactive(urgency: &str, title: &str, body: &str) {
 }
 
 fn open_report() {
-    open_in_terminal("check");
+    open_gui_or_terminal("check");
+}
+
+/// The report window when this binary has it, else `sysdoctor <args>` in a terminal. Decided at
+/// run time: the binary now at our path may be a rebuild without `gui`, whose `gui` exits 2.
+/// Blocks until the window or terminal closes.
+pub fn open_gui_or_terminal(args: &str) {
+    let gui = crate::finding::exe().and_then(|exe| Command::new(exe).arg("gui").status());
+    if !gui.is_ok_and(|s| s.success()) {
+        open_in_terminal(args);
+    }
 }
 
 /// Run `sysdoctor <args>` in a new terminal window, which waits for Enter before closing.
@@ -174,6 +184,22 @@ pub fn watch(findings: &[Finding], ignored: usize) -> io::Result<()> {
 /// One ExecStart= word: double-quoted, with systemd's specifier (%) and variable ($) expansion escaped.
 fn systemd_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$"))
+}
+
+/// Disable the timer and delete its units.
+pub fn uninstall() -> io::Result<()> {
+    let dir = xdg("XDG_CONFIG_HOME", ".config").ok_or(io::ErrorKind::NotFound)?.join("systemd/user");
+    // fails harmlessly when the timer was never enabled
+    let _ = run("systemctl", &["--user", "disable", "--now", "sysdoctor.timer"]);
+    for f in ["sysdoctor.timer", "sysdoctor.service"] {
+        match fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    let _ = run("systemctl", &["--user", "daemon-reload"]);
+    println!("Removed the hourly timer. History in {} is kept; delete it if you like.", state_dir()?.display());
+    Ok(())
 }
 
 pub fn install() -> io::Result<()> {

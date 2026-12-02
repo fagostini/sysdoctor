@@ -97,8 +97,8 @@ sysdoctor completions zsh > ~/.zfunc/_sysdoctor     # or bash, fish, elvish, pow
 | `check` | Health report. `--fix` offers to run fixes, `-q` shows only problems, `--bar` prints status bar JSON |
 | `clean` | Lists reclaimable space. `--apply` trashes regenerable files and offers cleanup commands |
 | `gui` | Report window: Run and Ignore per problem, tick-and-clean cleanup list, embedded terminal. Needs `--features gui` |
-| `tray` | Status icon in the panel. `--install` starts it at every login |
-| `watch` | For timers: notifies on new problems, records daily snapshots. `--install`, `--snooze H` |
+| `tray` | Status icon in the panel. `--install` starts it at every login, `--uninstall` removes it |
+| `watch` | For timers: notifies on new problems, records daily snapshots. `--install`, `--uninstall`, `--snooze H` |
 | `growth` | What grew on disk over the last N days |
 | `trends` | Battery health and disk wear over time |
 | `startup` | What slows boot, login and new terminals |
@@ -192,7 +192,9 @@ It refreshes every 15 minutes. When the hourly timer is installed it shows the t
 sysdoctor tray --install   # start now and at every login
 ```
 
-To remove it: choose **Quit** in the menu, then `rm ~/.config/autostart/sysdoctor-tray.desktop`.
+To remove it: `sysdoctor tray --uninstall` stops it and removes it from login.
+
+**Open full report**, **Fix problems…** and **Clean up…** open the report window when sysdoctor was built with it, otherwise a terminal.
 
 Works on KDE, Cinnamon, XFCE, MATE and most other panels that support StatusNotifierItem tray icons. **GNOME** needs the *AppIndicator and KStatusNotifierItem Support* extension (preinstalled on Ubuntu).
 
@@ -216,19 +218,20 @@ Lists reclaimable space, largest first. By default it is a **dry run** and chang
 
 `--apply` first shows every folder it will move to the trash and asks once. It then offers each cleanup command individually. Trashed files still use disk space until you empty the trash.
 
-### `sysdoctor watch [--install] [--snooze HOURS]`
+### `sysdoctor watch [--install | --uninstall] [--snooze HOURS]`
 
 Runs the checks and sends a desktop notification **only for problems that were not there on the previous run**. A problem whose number changes ("91% full" → "92% full") is not new, but one that gets worse (warning → critical) is.
 
 Several new problems at once arrive as **one** notification listing them all. Each notification has two buttons:
 
-- **Show report** opens a terminal with the full `sysdoctor check` output (the first terminal found of `xdg-terminal-exec`, `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `kitty`, `alacritty`, `xterm`).
+- **Show report** opens the report window, or without it a terminal with the full `sysdoctor check` output (the first terminal found of `xdg-terminal-exec`, `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `kitty`, `alacritty`, `xterm`).
 - **Snooze 24h** silences notifications for a day.
 
 ```sh
 sysdoctor watch --install    # hourly systemd user timer, low CPU and I/O priority
 sysdoctor watch --snooze 8   # quiet for 8 hours
 sysdoctor watch --snooze 0   # resume
+sysdoctor watch --uninstall  # stop the hourly timer
 ```
 
 Critical problems still notify during a snooze. Other new problems wait: you get them in one notification after the snooze ends, if they are still there.
