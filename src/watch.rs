@@ -19,12 +19,20 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Identity of a problem across runs. Digits are stripped so "91% full" -> "92% full" isn't "new";
-/// severity is kept so warn -> crit re-notifies.
-// ponytail: digit stripping also merges e.g. /mnt/disk2 and /mnt/disk3; add a per-finding key if that bites.
+/// Identity of a problem across runs. Measurements (words starting with a digit, like "91%",
+/// "71°C", "26") lose their digits, so "91% full" -> "92% full" isn't "new". Digits inside names
+/// stay: /mnt/disk2 and /mnt/disk3, BAT0 and BAT1 are different problems. Severity is kept so
+/// warn -> crit re-notifies.
 pub fn key(f: &Finding) -> String {
-    let t: String = f.title.chars().filter(|c| !c.is_ascii_digit()).collect();
-    format!("{}|{:?}|{t}", f.id, f.severity)
+    let t: Vec<String> = f
+        .title
+        .split(' ')
+        .map(|w| {
+            let measure = w.trim_start_matches(['~', '(', '+', '-']).starts_with(|c: char| c.is_ascii_digit());
+            if measure { w.chars().filter(|c| !c.is_ascii_digit()).collect() } else { w.to_string() }
+        })
+        .collect();
+    format!("{}|{:?}|{}", f.id, f.severity, t.join(" "))
 }
 
 pub fn new_problems<'a>(prev: &HashSet<String>, findings: &'a [Finding]) -> Vec<&'a Finding> {
@@ -366,15 +374,26 @@ pub fn snapshot(home: &Path) -> io::Result<Vec<Snap>> {
     Ok(snaps)
 }
 
-/// Days until `free` bytes are used up at the rate seen between two samples. None if not growing.
-fn days_until_full(used0: u64, t0: u64, used1: u64, t1: u64, free: u64) -> Option<f64> {
-    let days = t1.checked_sub(t0)? as f64 / 86400.0;
-    let rate = (used1 as f64 - used0 as f64) / days;
-    (days > 0.0 && rate > 0.0).then(|| free as f64 / rate)
+/// Growth in bytes/day: least-squares slope through (timestamp, used) samples, so one big
+/// download or deletion doesn't swing the forecast like a first-vs-last difference would.
+/// None if fewer than two distinct timestamps.
+fn growth_per_day(points: &[(u64, u64)]) -> Option<f64> {
+    let n = points.len() as f64;
+    let (mx, my) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 as f64 / n, y + p.1 as f64 / n));
+    let (cov, var) = points.iter().fold((0.0, 0.0), |(c, v), p| {
+        let dx = p.0 as f64 - mx;
+        (c + dx * (p.1 as f64 - my), v + dx * dx)
+    });
+    (var > 0.0).then(|| cov / var * 86400.0)
+}
+
+/// Days until `free` bytes are used up at `per_day`. None if not growing.
+fn days_until_full(per_day: f64, free: u64) -> Option<f64> {
+    (per_day > 0.0).then(|| free as f64 / per_day)
 }
 
 /// "/ full in ~N days" from the daily growth history (read only: the timer does the measuring).
-// ponytail: two-point rate over >=7 days; least-squares fit if one-off bursts cause false alarms.
+/// Fits the last 30 days of samples, once they span at least 7 days.
 pub fn disk_forecast() -> Vec<Finding> {
     let cfg = crate::config::get();
     if !cfg.disk_forecast {
@@ -383,16 +402,19 @@ pub fn disk_forecast() -> Vec<Finding> {
     let Ok(dir) = state_dir() else { return vec![] };
     let snaps = load(&dir.join("growth.jsonl"));
     let Some(cur) = snaps.last() else { return vec![] };
-    let Some(base) = snaps.iter().rev().find(|s| s.ts + 7 * 86400 <= cur.ts) else { return vec![] };
+    if !snaps.iter().any(|s| s.ts + 7 * 86400 <= cur.ts) {
+        return vec![];
+    }
+    let recent: Vec<&Snap> = snaps.iter().filter(|s| s.ts + 30 * 86400 >= cur.ts).collect();
     let mut out = vec![];
-    for (k, &used1) in &cur.sizes {
+    for k in cur.sizes.keys() {
         let Some(mp) = k.strip_prefix("mount ") else { continue };
-        let Some(&used0) = base.sizes.get(k) else { continue };
+        let points: Vec<(u64, u64)> = recent.iter().filter_map(|s| Some((s.ts, *s.sizes.get(k)?))).collect();
+        let Some(per_day) = growth_per_day(&points) else { continue };
         let Ok(st) = nix::sys::statvfs::statvfs(mp) else { continue };
         let free = st.blocks_available() * st.fragment_size();
-        let Some(days) = days_until_full(used0, base.ts, used1, cur.ts, free) else { continue };
+        let Some(days) = days_until_full(per_day, free) else { continue };
         if days <= cfg.disk_forecast_days as f64 {
-            let per_day = (used1 - used0) as f64 / ((cur.ts - base.ts) as f64 / 86400.0);
             out.push(
                 Finding::new("disk-forecast", Severity::Warn, format!("{mp} full in ~{:.0} days", days.max(1.0)))
                     .detail(format!("growing {}/day, {} free", human(per_day as u64), human(free)))
@@ -452,11 +474,18 @@ mod tests {
     #[test]
     fn forecast_math() {
         let d = 86400;
-        // 1G/day growth, 10G free -> 10 days
-        assert_eq!(days_until_full(0, 0, 10 << 30, 10 * d, 10 << 30), Some(10.0));
-        assert_eq!(days_until_full(5, 0, 5, 10 * d, 100), None); // flat
-        assert_eq!(days_until_full(9, 0, 5, 10 * d, 100), None); // shrinking
-        assert_eq!(days_until_full(0, d, 5, d, 100), None); // same timestamp
+        let g = 1u64 << 30;
+        // steady 1G/day, 10G free -> 10 days
+        let steady: Vec<(u64, u64)> = (0..10).map(|i| (i * d, i * g)).collect();
+        let per_day = growth_per_day(&steady).unwrap();
+        assert!((per_day - g as f64).abs() < 1.0);
+        assert_eq!(days_until_full(per_day, 10 * g).map(f64::round), Some(10.0));
+        // flat for 10 days, then one 5G download on the last day: the fit is well below 5G/day
+        let burst: Vec<(u64, u64)> = (0..11).map(|i| (i * d, if i == 10 { 5 * g } else { 0 })).collect();
+        assert!(growth_per_day(&burst).unwrap() < g as f64);
+        assert_eq!(days_until_full(0.0, 100), None); // flat
+        assert_eq!(days_until_full(-5.0, 100), None); // shrinking
+        assert_eq!(growth_per_day(&[(d, 0), (d, 5)]), None); // same timestamp
     }
 
     #[test]
@@ -473,6 +502,13 @@ mod tests {
         assert_eq!(got, ["ntp"]);
         let esc = [f("disk-full", Severity::Crit, "/ is 98% full")]; // escalation re-notifies
         assert_eq!(new_problems(&prev, &esc).len(), 1);
+        // digits in names are identity, digits in measurements aren't
+        let k = |t: &str| key(&f("x", Severity::Warn, t));
+        assert_ne!(k("/mnt/disk2 is 91% full"), k("/mnt/disk3 is 91% full"));
+        assert_ne!(k("BAT0 health 70%"), k("BAT1 health 70%"));
+        assert_eq!(k("/dev/nvme0n1 running hot: 71°C"), k("/dev/nvme0n1 running hot: 68°C"));
+        assert_eq!(k("26 error patterns this boot, 5 new"), k("31 error patterns this boot, 2 new"));
+        assert_eq!(k("/ full in ~12 days"), k("/ full in ~9 days"));
     }
 
     #[test]

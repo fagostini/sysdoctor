@@ -31,6 +31,10 @@ pub fn mount_of_uuid(uuid: &str) -> Option<PathBuf> {
     })
 }
 
+/// Note prefix for a tool sysdoctor can't read unattended by design (no stored password):
+/// reported as skipped, not as a missing backup.
+const SKIP: &str = "skipped: ";
+
 /// (tool, newest backup timestamp, note) for each backup tool found.
 fn backups() -> Vec<(&'static str, Option<u64>, String)> {
     let mut out = vec![];
@@ -61,14 +65,28 @@ fn backups() -> Vec<(&'static str, Option<u64>, String)> {
             .into_iter()
             .find(|b| run(b, &["--version"]).is_some());
         // timeout: a remote repository on a slow or absent network must not stall the check
-        let list = bin.and_then(|b| run("timeout", &["30", b, "snapshot", "list", "--all", "--json", "--config-file", &kcfg.to_string_lossy()]));
+        let res = bin.and_then(|b| {
+            std::process::Command::new("timeout")
+                .args(["30", b, "snapshot", "list", "--all", "--json", "--config-file", &kcfg.to_string_lossy()])
+                .output()
+                .ok()
+        });
+        // kopia's own reason ("host is down", "invalid password") beats a guess
+        let why = res.as_ref().and_then(|o| String::from_utf8_lossy(&o.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()));
+        let list = res.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         match list {
             Some(j) => {
                 let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_default();
                 let newest = v.as_array().into_iter().flatten().filter_map(|s| s["endTime"].as_str()).max().and_then(epoch);
                 out.push(("Kopia", newest, String::new()));
             }
-            None => out.push(("Kopia", None, "repository not reachable (offline, or password not stored)".into())),
+            // kopia keeps the password next to its config unless told not to (or it's in a keyring)
+            None if !home.join(".config/kopia/repository.config.kopia-password").exists() => out.push((
+                "Kopia",
+                None,
+                format!("{SKIP}password not stored, so snapshots can't be listed unattended. Reconnect without --persist-credentials=false, or `sysdoctor ignore \"kopia\"`"),
+            )),
+            None => out.push(("Kopia", None, format!("repository not reachable: {}", why.unwrap_or_else(|| "no output".into())))),
         }
     }
     out.extend(restic());
@@ -121,10 +139,12 @@ fn restic() -> Option<(&'static str, Option<u64>, String)> {
         return Some(("restic", newest_mtime(&dir.join("snapshots")), String::new()));
     }
     let has_pw = ["RESTIC_PASSWORD", "RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND"].iter().any(|k| std::env::var_os(k).is_some());
-    let list = has_pw.then(|| run("timeout", &["30", "restic", "-r", &repo, "snapshots", "--json", "--no-lock"])).flatten();
-    Some(match list {
+    if !has_pw {
+        return Some(("restic", None, format!("{SKIP}remote repository needs RESTIC_PASSWORD_FILE or RESTIC_PASSWORD_COMMAND in the environment")));
+    }
+    Some(match run("timeout", &["30", "restic", "-r", &repo, "snapshots", "--json", "--no-lock"]) {
         Some(j) => ("restic", newest(&serde_json::from_str(&j).unwrap_or_default(), "time").and_then(|t| epoch(&t)), String::new()),
-        None => ("restic", None, "repository not reachable (offline, or no password in the environment)".into()),
+        None => ("restic", None, "repository not reachable (offline?)".into()),
     })
 }
 
@@ -194,7 +214,10 @@ pub fn backup() -> Vec<Finding> {
                 };
                 f.detail(note)
             }
-            None => Finding::new("backup", Severity::Warn, format!("{tool}: no snapshot found")).detail(note),
+            None => match note.strip_prefix(SKIP) {
+                Some(why) => Finding::skipped("backup", format!("{tool}: {why}")),
+                None => Finding::new("backup", Severity::Warn, format!("{tool}: no snapshot found")).detail(note),
+            },
         })
         .collect()
 }

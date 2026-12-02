@@ -41,7 +41,15 @@ fn run_plugin(path: &Path, timeout: Duration) -> Finding {
     let Ok(mut child) = Command::new(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
         return Finding::skipped("plugin", format!("{name}: cannot execute"));
     };
-    // ponytail: poll loop; a plugin printing >64K before exiting blocks on the pipe and times out.
+    // Drain stdout on a thread: a plugin printing more than the pipe holds (64K) would otherwise
+    // block before exiting and be reported as timed out.
+    let mut pipe = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = pipe.as_mut().map(|p| p.read_to_string(&mut s));
+        let _ = tx.send(s);
+    });
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -54,8 +62,8 @@ fn run_plugin(path: &Path, timeout: Duration) -> Finding {
             }
         }
     };
-    let mut out = String::new();
-    let _ = child.stdout.take().map(|mut s| s.read_to_string(&mut out));
+    // a background process the plugin left running can hold the pipe open: don't wait for it forever
+    let out = rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
     let mut lines = out.lines();
     let title = lines.next().filter(|l| !l.trim().is_empty()).unwrap_or("no output");
     let detail = lines.collect::<Vec<_>>().join("\n");
@@ -490,6 +498,8 @@ mod tests {
         let f = run_plugin(&mk("bk", "echo 'backup old'; echo 'last: 9d'; exit 2"), t);
         assert_eq!((f.severity, f.title.as_str(), f.detail.as_str()), (Severity::Crit, "bk: backup old", "last: 9d"));
         assert!(run_plugin(&mk("unk", "exit 3"), t).title.starts_with("skipped"));
+        let f = run_plugin(&mk("big", "echo big; head -c 200000 /dev/zero | tr '\\0' a; exit 1"), t);
+        assert_eq!((f.severity, f.title.as_str()), (Severity::Warn, "big: big")); // > pipe buffer, no false timeout
         let f = run_plugin(&mk("slow", "sleep 5"), Duration::from_millis(300));
         assert_eq!(f.severity, Severity::Warn);
         assert!(f.title.contains("timed out"));
