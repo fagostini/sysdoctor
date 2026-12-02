@@ -1,8 +1,8 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Ok,
@@ -51,6 +51,20 @@ impl Finding {
         self.fix = Some(Fix::Command(c.into()));
         self
     }
+    pub fn is_skipped(&self) -> bool {
+        self.severity == Severity::Ok && self.title.starts_with("skipped:")
+    }
+    /// Worth the user's attention: a problem, or a skipped check that says how to enable it.
+    pub fn actionable(&self) -> bool {
+        self.severity != Severity::Ok || (self.is_skipped() && self.fix.is_some())
+    }
+}
+
+/// Fix commands that only show information: no confirmation needed, labelled "Show".
+#[cfg(any(feature = "gui", test))]
+pub fn read_only(cmd: &str) -> bool {
+    const SHOW: &[&str] = &["journalctl ", "coredumpctl ", "ps ", "zpool status", "systemd-analyze", "sudo smartctl -a ", "sudo btrfs device stats ", "sudo du "];
+    !cmd.contains("&&") && !cmd.contains(';') && SHOW.iter().any(|p| cmd.starts_with(p))
 }
 
 /// Run a command; stdout on success, None if missing or failed.
@@ -84,6 +98,12 @@ pub fn is_root() -> bool {
 pub fn sudo_self(args: &str) -> String {
     let exe = exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "sysdoctor".into());
     format!("sudo {} {args}", sh_quote(&exe))
+}
+
+/// `<full path to this binary> <args>`, for fix commands: the app menu's PATH may lack ~/.cargo/bin.
+pub fn self_cmd(args: &str) -> String {
+    let exe = exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "sysdoctor".into());
+    format!("{} {args}", sh_quote(&exe))
 }
 
 /// Quote one word for `sh -c`. Every path or name that goes into a fix command must pass through
@@ -164,5 +184,15 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), evil);
         assert_eq!(printable("a\x1b]0;x\x07b\nc\td\r"), "a?]0;x?b\nc\td?");
         assert_eq!(Finding::ok("t", "x\x1b[2J").title, "x?[2J");
+    }
+
+    #[test]
+    fn show_vs_run() {
+        assert!(read_only("journalctl -b -p err"));
+        assert!(read_only("sudo smartctl -a /dev/sda"));
+        assert!(!read_only("sudo reboot"));
+        assert!(!read_only("journalctl -b; rm -rf x"));
+        assert!(Finding::skipped("smart", "x").cmd("sudo apt install smartmontools").actionable());
+        assert!(!Finding::skipped("ntp", "x").actionable());
     }
 }

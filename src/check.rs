@@ -1,4 +1,4 @@
-use crate::finding::{human, run, run_any, sh_quote, xdg, Finding, Severity};
+use crate::finding::{human, run, run_any, self_cmd, sh_quote, xdg, Finding, Severity};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 pub const CHECKS: &[fn() -> Vec<Finding>] = &[
     disks, smart, failed_units, reboot_required, crate::security::kernel, crate::security::updates, oom,
-    crate::health::memory_pressure, ntp, firewall, ssh_password, crate::security::permissions,
+    crate::health::memory_pressure, crate::health::swap, ntp, firewall, ssh_password, crate::security::permissions,
     crate::security::history_secrets, crate::security::expiries, crate::health::backup, battery,
     crate::health::throttling, crate::health::firmware, crate::health::journal_digest, crate::health::coredumps, crate::security::broken_packages,
-    fs_errors, crate::watch::disk_forecast, plugins,
+    crate::security::package_metadata, fs_errors, crate::watch::disk_forecast, plugins,
 ];
 
 /// User checks in $XDG_CONFIG_HOME/sysdoctor/checks.d, Nagios-style:
@@ -111,7 +111,14 @@ fn disks() -> Vec<Finding> {
             out.push(
                 Finding::new("disk-full", sev, format!("{mp} is {p:.0}% full"))
                     .detail(format!("{dev}: {} free", human(avail * frag)))
-                    .cmd("sysdoctor clean"),
+                    .cmd(self_cmd("clean")),
+            );
+        } else if mp == "/boot" && avail * frag < 200 << 20 {
+            // small separate /boot: a kernel update needs ~150M for image + initramfs, whatever the %
+            out.push(
+                Finding::new("disk-full", Severity::Warn, format!("/boot has only {} free", human(avail * frag)))
+                    .detail("The next kernel update may fail. Remove old kernels.")
+                    .cmd(self_cmd("clean")),
             );
         }
         let files = s.files();
@@ -152,8 +159,9 @@ fn smart() -> Vec<Finding> {
     let (mut checked, mut unreadable) = (0, 0);
     for d in block_disks() {
         let dev = format!("/dev/{d}");
-        let Some(j) = run_any("smartctl", &["-j", "-H", &dev]) else { continue };
+        let Some(j) = run_any("smartctl", &["-j", "-H", "-A", &dev]) else { continue };
         let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_default();
+        out.extend(wear_and_heat(&dev, &v));
         match v["smart_status"]["passed"].as_bool() {
             Some(false) => out.push(
                 Finding::new("smart", Severity::Crit, format!("{dev} SMART health FAILED"))
@@ -172,6 +180,22 @@ fn smart() -> Vec<Finding> {
     }
     if out.is_empty() {
         out.push(Finding::ok("smart", "SMART health OK"));
+    }
+    out
+}
+
+/// NVMe wear (percentage_used) and drive temperature from `smartctl -j -A`.
+fn wear_and_heat(dev: &str, v: &serde_json::Value) -> Vec<Finding> {
+    let mut out = vec![];
+    if let Some(w) = v["nvme_smart_health_information_log"]["percentage_used"].as_u64().filter(|w| *w >= 90) {
+        let sev = if w >= 100 { Severity::Crit } else { Severity::Warn };
+        out.push(Finding::new("smart", sev, format!("{dev} worn out: {w}% of rated writes used"))
+            .detail("Past its rated endurance the drive may turn read-only or fail. Plan a replacement and keep backups current."));
+    }
+    // ponytail: one threshold for all drives; HDDs prefer < 50°C, NVMe throttles around 70-80°C
+    if let Some(t) = v["temperature"]["current"].as_u64().filter(|t| *t >= 65) {
+        out.push(Finding::new("smart", Severity::Warn, format!("{dev} running hot: {t}°C"))
+            .detail("Heat shortens drive life. Check airflow, or add a heatsink to an NVMe drive."));
     }
     out
 }
@@ -219,9 +243,20 @@ fn oom() -> Vec<Finding> {
     if kills.is_empty() {
         return vec![Finding::ok("oom", "No OOM kills this boot")];
     }
+    let mut detail = kills.last().unwrap().to_string();
+    if crate::health::meminfo("SwapTotal") == Some(0) {
+        detail += &format!("\nNo swap configured: compressed RAM swap (zram) often prevents this ({}).", zram_install());
+    }
     vec![Finding::new("oom", Severity::Warn, format!("{} OOM kill(s) this boot", kills.len()))
-        .detail(kills.last().unwrap().to_string())
+        .detail(detail)
         .cmd("journalctl -k -b -g 'Out of memory'")]
+}
+
+fn zram_install() -> String {
+    match crate::pkg::detect() {
+        Some(crate::pkg::Pm::Apt) => crate::pkg::install("systemd-zram-generator"),
+        _ => crate::pkg::install("zram-generator"),
+    }
 }
 
 fn ntp() -> Vec<Finding> {
@@ -285,7 +320,6 @@ fn sshd_password_auth(path: &Path) -> bool {
     walk(path, 0).unwrap_or(true)
 }
 
-/// Minimal glob: supports a single '*' in the file name. Relative paths resolve against /etc/ssh.
 /// Sum of a btrfs devinfo error_stats file ("write_errs 0\nread_errs 2\n...").
 fn btrfs_errs(text: &str) -> u64 {
     text.lines().filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).sum()
@@ -310,7 +344,12 @@ fn fs_errors() -> Vec<Finding> {
         let devs = glob(&format!("{}/devinfo/*", d.display()));
         let n: u64 = devs.iter().filter_map(|v| fs::read_to_string(v.join("error_stats")).ok()).map(|t| btrfs_errs(&t)).sum();
         if n > 0 {
-            out.push(Finding::new("fs-errors", Severity::Crit, format!("btrfs {} has {n} device error(s)", name(&d))).cmd("sudo btrfs device stats /"));
+            // the sysfs dir is the filesystem UUID
+            let mp = crate::health::mount_of_uuid(&name(&d)).unwrap_or_else(|| PathBuf::from("/"));
+            out.push(
+                Finding::new("fs-errors", Severity::Crit, format!("btrfs {} has {n} device error(s)", mp.display()))
+                    .cmd(format!("sudo btrfs device stats {}", sh_quote(&mp.to_string_lossy()))),
+            );
         }
     }
     if let Some(s) = run("zpool", &["status", "-x"])
@@ -320,9 +359,13 @@ fn fs_errors() -> Vec<Finding> {
     {
         out.push(Finding::new("fs-errors", Severity::Crit, "ZFS pool unhealthy").detail(s.trim()).cmd("zpool status -v"));
     }
+    if out.is_empty() {
+        out.push(Finding::ok("fs-errors", "No filesystem errors recorded"));
+    }
     out
 }
 
+/// Minimal glob: supports a single '*' in the file name. Relative paths resolve against /etc/ssh.
 fn glob(pat: &str) -> Vec<PathBuf> {
     let p = if Path::new(pat).is_absolute() { PathBuf::from(pat) } else { Path::new("/etc/ssh").join(pat) };
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -349,6 +392,10 @@ fn ssh_password() -> Vec<Finding> {
     }
     if !["ssh", "sshd", "ssh.socket"].iter().any(|u| active(u)) {
         return vec![Finding::ok("ssh", "sshd not running")];
+    }
+    // Fedora and others ship sshd_config readable by root only: don't guess "yes"
+    if fs::File::open(cfg).is_err() {
+        return vec![Finding::skipped("ssh", "sshd_config readable by root only").cmd(crate::finding::sudo_self("check"))];
     }
     if !sshd_password_auth(cfg) {
         return vec![Finding::ok("ssh", "SSH password login disabled")];
@@ -454,6 +501,16 @@ mod tests {
         assert!(fix.contains("sshd_config.d/00-nopass.conf") && fix.ends_with("try-reload-or-restart sshd"));
         let fix = ssh_fix("# Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n", "ssh");
         assert!(fix.contains("sed -i '1i PasswordAuthentication no' /etc/ssh/sshd_config") && fix.ends_with(" ssh"));
+    }
+
+    #[test]
+    fn drive_wear_heat() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"nvme_smart_health_information_log":{"percentage_used":95},"temperature":{"current":71}}"#).unwrap();
+        let f = wear_and_heat("/dev/nvme0n1", &v);
+        assert_eq!(f.len(), 2);
+        assert!(f[0].title.contains("95%") && f[1].title.contains("71°C"));
+        let cool: serde_json::Value = serde_json::from_str(r#"{"nvme_smart_health_information_log":{"percentage_used":3},"temperature":{"current":40}}"#).unwrap();
+        assert!(wear_and_heat("/dev/nvme0n1", &cool).is_empty());
     }
 
     #[test]

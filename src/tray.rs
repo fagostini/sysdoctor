@@ -1,6 +1,6 @@
 //! `sysdoctor tray`: StatusNotifierItem icon (KDE, Cinnamon via xapp-sn-watcher, XFCE; GNOME needs AppIndicator).
 use crate::finding::{xdg, Finding, Severity};
-use crate::watch::{key, new_problems, open_in_terminal, snooze};
+use crate::watch::{key, open_in_terminal, recent_status, snooze, snoozed_until};
 use std::collections::HashSet;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
@@ -206,9 +206,17 @@ impl ksni::Tray for SysTray {
         m.push(item(if self.busy { "Checking…" } else { "Check now" }, !self.busy, |t| {
             let _ = t.refresh.send(());
         }));
-        m.push(item("Snooze notifications 24h", true, |_| {
-            let _ = snooze(24);
-        }));
+        match snoozed_until() {
+            Some(t) => {
+                m.push(item(format!("Notifications snoozed until {}", hhmm(SystemTime::UNIX_EPOCH + Duration::from_secs(t))), false, |_| {}));
+                m.push(item("Resume notifications", true, |_| {
+                    let _ = snooze(0);
+                }));
+            }
+            None => m.push(item("Snooze notifications 24h", true, |_| {
+                let _ = snooze(24);
+            })),
+        }
         m.push(toggle("Monochrome icon", self.mono, |t| t.mono = !t.mono));
         m.push(toggle("Red dot instead of count", self.dot, |t| t.dot = !t.dot));
         m.push(MenuItem::Separator);
@@ -245,28 +253,43 @@ pub fn run(checks: fn() -> (Vec<Finding>, Vec<Finding>)) -> io::Result<()> {
         }
     });
     let mut prev: Option<HashSet<String>> = None; // None: first run, problems at login aren't "new"
+    let mut forced = false;
     loop {
-        handle.update(|t| t.busy = true);
-        let (f, ignored) = checks();
-        let fresh = prev.as_ref().is_some_and(|p| !new_problems(p, &f).is_empty());
-        prev = Some(f.iter().map(key).collect());
-        let problems: Vec<(Severity, String)> = f.into_iter().filter(|f| f.severity != Severity::Ok).map(|f| (f.severity, f.title)).collect();
+        // The hourly timer already ran every check: show its result while it is fresh, so the tray
+        // doesn't repeat slow checks (backup repositories, SMART, journal) every 15 minutes.
+        let (problems, keys, ignored, checked) = match recent_status(REFRESH.as_secs() * 5).filter(|_| !forced) {
+            Some(s) => {
+                let keys = s.problems.iter().map(|p| p.2.clone()).collect::<HashSet<_>>();
+                let problems = s.problems.into_iter().map(|(sev, title, _)| (sev, title)).collect::<Vec<_>>();
+                (problems, keys, s.ignored, SystemTime::UNIX_EPOCH + Duration::from_secs(s.ts))
+            }
+            None => {
+                handle.update(|t| t.busy = true);
+                let (f, ignored) = checks();
+                let p: Vec<&Finding> = f.iter().filter(|f| f.severity != Severity::Ok).collect();
+                let keys = p.iter().map(|f| key(f)).collect();
+                (p.into_iter().map(|f| (f.severity, f.title.clone())).collect(), keys, ignored.len(), SystemTime::now())
+            }
+        };
+        let fresh = prev.as_ref().is_some_and(|p| !keys.is_subset(p));
+        prev = Some(keys);
         if handle
             .update(|t| {
                 t.attention |= fresh;
                 t.problems = problems;
-                t.ignored = ignored.len();
-                t.checked = Some(SystemTime::now());
+                t.ignored = ignored;
+                t.checked = Some(checked);
                 t.busy = false;
             })
             .is_none()
         {
             return Ok(()); // tray service ended
         }
-        match rx.recv_timeout(REFRESH) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+        forced = match rx.recv_timeout(REFRESH) {
+            Ok(()) => true, // "Check now": run the checks, never the cached result
+            Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
-        }
+        };
     }
 }
 

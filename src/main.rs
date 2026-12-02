@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode};
 #[derive(Parser)]
 #[command(version = finding::VERSION)]
 struct Cli {
-    /// Machine-readable output (check, clean, startup)
+    /// Machine-readable output (check, clean, startup, growth, trends, config)
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -38,6 +38,9 @@ enum Cmd {
         /// Offer to run each problem's fix command, one by one
         #[arg(long, conflicts_with = "bar")]
         fix: bool,
+        /// Show only problems and skipped checks that say how to enable them
+        #[arg(short, long, conflicts_with = "bar")]
+        quiet: bool,
     },
     /// List reclaimable space (dry run by default)
     Clean {
@@ -179,9 +182,14 @@ fn run_fixes<'a>(findings: impl Iterator<Item = &'a Finding>) {
     }
 }
 
-/// All checks, split into (active, ignored).
+/// All checks, split into (active, ignored). Run concurrently: most wait on other programs or
+/// the network (backup repositories), so the slowest sets the pace instead of the sum. Order is kept.
 fn checks() -> (Vec<Finding>, Vec<Finding>) {
-    config::split_ignored(check::CHECKS.iter().flat_map(|c| c()).collect())
+    let all: Vec<Finding> = std::thread::scope(|sc| {
+        let hs: Vec<_> = check::CHECKS.iter().map(|c| sc.spawn(c)).collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    config::split_ignored(all)
 }
 
 /// Cleanup findings minus ignored ones, biggest first.
@@ -214,14 +222,18 @@ fn main() -> ExitCode {
             println!("{}", bar(&checks().0));
             ExitCode::SUCCESS // bars treat non-zero exit as module failure
         }
-        Cmd::Check { bar: false, fix } => {
+        Cmd::Check { bar: false, fix, quiet } => {
             let (f, ignored) = checks();
-            output(&f, cli.json);
+            let shown: Vec<Finding> = f.iter().filter(|f| !quiet || f.actionable()).cloned().collect();
+            output(&shown, cli.json);
+            if quiet && shown.is_empty() && !cli.json {
+                println!("No problems.");
+            }
             if !ignored.is_empty() && !cli.json {
                 println!("\n({} ignored, see `sysdoctor ignore`)", ignored.len());
             }
             if fix {
-                run_fixes(f.iter().filter(|f| f.severity != Severity::Ok));
+                run_fixes(f.iter().filter(|f| f.actionable()));
             }
             ExitCode::from(f.iter().map(|f| f.severity).max().unwrap_or(Severity::Ok) as u8)
         }
@@ -244,7 +256,8 @@ fn main() -> ExitCode {
                 watch::snooze(h)
             } else {
                 // each step runs even if an earlier one failed
-                let w = watch::watch(&checks().0);
+                let (f, ignored) = checks();
+                let w = watch::watch(&f, ignored.len());
                 let g = watch::snapshot(&home).map(|_| ());
                 let t = watch::record_metrics();
                 w.and(g).and(t)
@@ -255,8 +268,9 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Cmd::Growth { days } => watch::growth(&home, days).map_or_else(|e| fail("growth", e), |_| ExitCode::SUCCESS),
-        Cmd::Trends => watch::trends().map_or_else(|e| fail("trends", e), |_| ExitCode::SUCCESS),
+        Cmd::Growth { days } => watch::growth(&home, days, cli.json).map_or_else(|e| fail("growth", e), |_| ExitCode::SUCCESS),
+        Cmd::Trends => watch::trends(cli.json).map_or_else(|e| fail("trends", e), |_| ExitCode::SUCCESS),
+        Cmd::Report if cli.json => fail("report", "is Markdown; for JSON use `sysdoctor check --json`"),
         Cmd::Report => {
             print!("{}", report::report(&checks().0));
             ExitCode::SUCCESS
@@ -288,6 +302,10 @@ fn main() -> ExitCode {
             Ok(false) => fail("ignore", format!("\"{p}\" is not in the ignore list")),
             Err(e) => fail("ignore", e),
         },
+        Cmd::Config if cli.json => {
+            println!("{}", serde_json::to_string_pretty(config::get()).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
         Cmd::Config => {
             let path = config::path().unwrap_or_default();
             let state = if path.exists() { "loaded from" } else { "defaults; override in" };

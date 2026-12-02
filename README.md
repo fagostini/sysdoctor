@@ -25,9 +25,9 @@ It can also watch in the background and notify you only when something *new* goe
 
 ## Features
 
-- **Health check:** about 20 checks covering disks, SMART, failed services, updates, pending reboot, memory, broken packages, filesystem errors, crashes, disk-full forecast, firewall, SSH, file permissions, leaked tokens in shell history, expiring keys and certificates, backups, battery, CPU throttling, firmware, system log errors and clock sync. Each problem says what is wrong and how to fix it.
-- **Cleanup advisor:** finds reclaimable space (stale build output, package and developer caches, AI models, old kernels, journal, crash dumps, containers, conda, snap, flatpak) and sizes it before you decide anything.
-- **Report window** (`sysdoctor gui`): the full report with a Run button per problem, a tick list for cleanup with a live total of what you selected, ignored issues kept visible with **Stop ignoring**, and an embedded terminal that shows commands running.
+- **Health check:** about 25 checks covering disks (including a small `/boot`), SMART health, SSD wear and drive temperature, failed services, updates, stale package lists, pending reboot, memory, swap, broken packages, filesystem errors, crashes, disk-full forecast, firewall, SSH, file permissions, leaked tokens in shell history, expiring keys and certificates, backups, battery, CPU throttling, firmware, system log errors and clock sync. Each problem says what is wrong and how to fix it.
+- **Cleanup advisor:** finds reclaimable space (stale build output, package and developer caches, AI models, old kernels, journal, crash dumps, containers, conda, snap, flatpak, the biggest files in your home, old installers and archives in `~/Downloads`) and sizes it before you decide anything.
+- **Report window** (`sysdoctor gui`): the full report with a Run (or Show) button per problem, a tick list for cleanup with a live total of what you selected, a History tab with disk usage over time and what grew, ignored issues kept visible with **Stop ignoring**, and an embedded terminal that shows commands running. Ctrl+R / F5 re-checks, Ctrl+W / Ctrl+Q closes.
 - **Tray icon:** a heart that turns yellow or red, counts problems, and pulses when something new appears.
 - **Background watch:** an hourly timer that notifies you only about *new* problems, with snooze.
 - **History:** what grew on disk, battery and disk wear over time, and what slows boot, login and your shell.
@@ -94,7 +94,7 @@ sysdoctor completions zsh > ~/.zfunc/_sysdoctor     # or bash, fish, elvish, pow
 
 | Command | Does |
 |---|---|
-| `check` | Health report. `--fix` offers to run fixes, `--bar` prints status bar JSON |
+| `check` | Health report. `--fix` offers to run fixes, `-q` shows only problems, `--bar` prints status bar JSON |
 | `clean` | Lists reclaimable space. `--apply` trashes regenerable files and offers cleanup commands |
 | `gui` | Report window: Run and Ignore per problem, tick-and-clean cleanup list, embedded terminal. Needs `--features gui` |
 | `tray` | Status icon in the panel. `--install` starts it at every login |
@@ -186,7 +186,7 @@ A heart with a pulse line in the panel tray: **green** all OK, **yellow** warnin
 
 Ignored problems are not counted.
 
-It re-runs the checks every 15 minutes. Only one instance runs at a time.
+It refreshes every 15 minutes. When the hourly timer is installed it shows the timer's latest result instead of repeating every check; **Check now** always runs them. While notifications are snoozed the menu says until when, with **Resume notifications**. Only one instance runs at a time.
 
 ```sh
 sysdoctor tray --install   # start now and at every login
@@ -222,7 +222,7 @@ Runs the checks and sends a desktop notification **only for problems that were n
 
 Several new problems at once arrive as **one** notification listing them all. Each notification has two buttons:
 
-- **Show report** opens a terminal with the full `sysdoctor check` output (via `x-terminal-emulator`).
+- **Show report** opens a terminal with the full `sysdoctor check` output (the first terminal found of `xdg-terminal-exec`, `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `kitty`, `alacritty`, `xterm`).
 - **Snooze 24h** silences notifications for a day.
 
 ```sh
@@ -231,7 +231,7 @@ sysdoctor watch --snooze 8   # quiet for 8 hours
 sysdoctor watch --snooze 0   # resume
 ```
 
-Problems that appear during a snooze are remembered as seen, so they won't pop up when it ends. `sysdoctor check` still shows them.
+Critical problems still notify during a snooze. Other new problems wait: you get them in one notification after the snooze ends, if they are still there.
 
 `watch` also records one disk-size snapshot (for `growth`) and one health sample (for `trends`) per day.
 
@@ -292,7 +292,9 @@ sysdoctor ignore --remove casper-md5check
 
 The list lives in `~/.config/sysdoctor/ignore`, one pattern per line. Ignored findings disappear from `check`, `watch`, `--bar`, `report` and the tray count, and `check` shows how many were hidden. The window keeps them visible in an **Ignored** section with a **Stop ignoring** button, which removes every pattern that matches.
 
-The window's **Ignore** button adds `id:<the finding's id>`, so it mutes that whole kind of finding (for example all failed units) and nothing else: ignoring `id:ssh` does not hide a private key finding whose title mentions `~/.ssh`. Use `sysdoctor ignore` with part of the title to be more specific.
+The window's **Ignore** button adds `id:<the finding's id>`, so it mutes that whole kind of finding (for example all failed units) and nothing else: ignoring `id:ssh` does not hide a private key finding whose title mentions `~/.ssh`. Its **Ignore this one** choice adds part of the title instead (the longest stretch without digits, so `/ is 91% full` still matches at 92%).
+
+One noisy line in the system log error summary can be muted without muting the whole check: `sysdoctor ignore "journal:dhcpcd is not running"` hides error patterns containing that text.
 
 ### `--json`
 
@@ -328,6 +330,9 @@ expiry_warn_days = 30   # keys/certificates expiring within (default 30)
 cert_paths = ["/etc/ssl/private/mysite.pem"]   # extra certificates to watch
 disk_forecast = false   # predict when disks fill up (default true; needs `watch --install` history)
 disk_forecast_days = 14 # warn when predicted full within (default 30)
+downloads_days = 90     # list installers/archives in ~/Downloads older than this (default 60)
+restic_repo = "/mnt/backup/restic"  # when $RESTIC_REPOSITORY isn't visible to the timer, tray or app menu
+borg_repo = "/mnt/backup/borg"      # same for $BORG_REPO
 ```
 
 A misspelled key is reported, and the defaults are used, rather than silently ignored.
@@ -416,10 +421,10 @@ Adding a check means writing one `fn() -> Vec<Finding>` and listing it in `CHECK
 ### Known limits
 
 - restic and borg are found through `$RESTIC_REPOSITORY` / `$BORG_REPO` (or a borgmatic config). Local repositories are read without a password; remote ones need the password in the environment, otherwise they show as "not reachable". snapper needs your user in `ALLOW_USERS`.
-- Package checks detect apt, dnf, pacman or zypper. They read cached metadata only (no network, no root), so counts are as fresh as the last refresh. Pending reboot on Fedora needs `dnf needs-restarting` (dnf-plugins-core); without it the reboot check is skipped. On Arch, update counts reflect the last `pacman -Sy`. The .deb package and `x-terminal-emulator` fallback are Debian-family only.
+- Package checks detect apt, dnf, pacman or zypper. They read cached metadata only (no network, no root), so counts are as fresh as the last refresh. Pending reboot on Fedora needs `dnf needs-restarting` (dnf-plugins-core); without it the reboot check is skipped. On Arch, update counts reflect the last `pacman -Sy`. Stale package lists are detected on apt and pacman (dnf and zypper refresh on their own timers). The .deb package is Debian-family only.
 - The project scan skips folders whose names start with `.`, so a project kept in a hidden folder will not be found.
 - `growth` tracks only the top level of your home folder.
-- Thermal throttling uses a fixed threshold of 100 events since boot, which some laptops exceed under normal load. `ignore throttling` if it's noise for you.
+- Thermal throttling warns when the CPUs spent 5% or more of the time since boot throttled. It needs Linux 5.18 or newer (`core_throttle_total_time_ms`); older kernels skip it.
 - Flatpak does not report sizes for unused runtimes, so those show a count only.
 
 ## Development

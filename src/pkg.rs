@@ -119,6 +119,24 @@ pub fn reboot_needed() -> Option<bool> {
     }
 }
 
+/// (seconds since the package lists were last refreshed, refresh command). None: unknown for this distro.
+pub fn metadata_age() -> Option<(u64, &'static str)> {
+    // apt and pacman rewrite a list only when it changed; with several repos the newest one tracks the last refresh
+    let (dir, suffixes, cmd): (&str, &[&str], &str) = match detect()? {
+        Pm::Apt => ("/var/lib/apt/lists", &["Release", "InRelease"], "sudo apt update"),
+        Pm::Pacman => ("/var/lib/pacman/sync", &[".db"], "sudo pacman -Sy"),
+        // dnf and zypper refresh from their own timers
+        Pm::Dnf | Pm::Zypper => return None,
+    };
+    let newest = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| suffixes.iter().any(|s| e.file_name().to_string_lossy().ends_with(s)))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()?;
+    Some((newest.elapsed().map(|d| d.as_secs()).unwrap_or(0), cmd))
+}
+
 /// (cache dir, clean command) for downloaded packages.
 pub fn cache() -> Option<(&'static str, &'static str)> {
     Some(match detect()? {

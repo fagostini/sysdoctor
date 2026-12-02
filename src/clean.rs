@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 pub const SCANNERS: &[fn(&Path) -> Vec<Finding>] =
-    &[projects, pkg_caches, ai_caches, stale_caches, user_trash, pkg_cache, old_kernels, containers, conda, journal, coredumps, snap, flatpak];
+    &[projects, pkg_caches, ai_caches, stale_caches, user_trash, pkg_cache, old_kernels, containers, conda, journal, coredumps, snap, flatpak, big_files, old_downloads];
 
 const MIN: u64 = 50 << 20; // ignore anything smaller than 50M
 
@@ -138,7 +138,7 @@ fn projects(home: &Path) -> Vec<Finding> {
         let sizes: Vec<u64> = paths.iter().map(|p| du(p)).collect();
         let detail = paths.iter().zip(&sizes).map(|(p, s)| format!("{:>8}  {}", human(*s), p.display())).collect::<Vec<_>>().join("\n");
         let id = if kind == "target" { "rust-target" } else { "node-modules" };
-        let mut f = Finding::ok(id, format!("{label} in {} projects untouched >30d (regenerable)", paths.len()))
+        let mut f = Finding::ok(id, format!("{label} in {} projects untouched >{}d (regenerable)", paths.len(), crate::config::get().stale_days))
             .detail(detail)
             .bytes(sizes.iter().sum());
         f.fix = Some(Fix::Trash(paths));
@@ -382,7 +382,7 @@ fn snap(_: &Path) -> Vec<Finding> {
         .filter_map(|(n, r)| fs::metadata(format!("/var/lib/snapd/snaps/{n}_{r}.snap")).ok())
         .map(|m| m.len())
         .sum();
-    let cmd = revs.iter().map(|(n, r)| format!("sudo snap remove {n} --revision {r}")).collect::<Vec<_>>().join(" && ");
+    let cmd = revs.iter().map(|(n, r)| format!("sudo snap remove {} --revision {}", sh_quote(n), sh_quote(r))).collect::<Vec<_>>().join(" && ");
     let mut f = Finding::new("snap", Severity::Ok, format!("{} disabled snap revisions", revs.len())).cmd(cmd);
     f.bytes = Some(b);
     vec![f]
@@ -412,9 +412,106 @@ fn flatpak(_: &Path) -> Vec<Finding> {
         .cmd("flatpak uninstall --unused")]
 }
 
+/// "~/rel" for a path under home.
+fn tilde(home: &Path, p: &Path) -> String {
+    p.strip_prefix(home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| p.display().to_string())
+}
+
+fn days_old(m: &fs::Metadata) -> u64 {
+    m.modified().ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs() / 86400)
+}
+
+/// Files of 1G or more under home, biggest first (top 10). Hidden dirs are skipped like in
+/// `find_artifacts`: they hold caches and app data reported elsewhere, or that apps need.
+// ponytail: fixed 1G threshold and top 10; config knobs if people ask
+fn big_files(home: &Path) -> Vec<Finding> {
+    const BIG: u64 = 1 << 30;
+    let dev = fs::symlink_metadata(home).map(|m| m.dev()).unwrap_or(0);
+    let mut found: Vec<(u64, u64, PathBuf)> = vec![];
+    let mut stack = vec![home.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(m) = e.path().symlink_metadata() else { continue };
+            if m.dev() != dev {
+                continue;
+            }
+            if m.is_dir() {
+                stack.push(e.path());
+            } else if m.is_file() && m.blocks() * 512 >= BIG {
+                found.push((m.blocks() * 512, days_old(&m), e.path()));
+            }
+        }
+    }
+    found.sort_by_key(|(b, _, _)| std::cmp::Reverse(*b));
+    found
+        .into_iter()
+        .take(10)
+        .map(|(b, days, p)| {
+            let mut f = Finding::new("big-file", Severity::Warn, format!("{} (review: modified {days} days ago)", tilde(home, &p))).bytes(b);
+            f.fix = Some(Fix::Trash(vec![p]));
+            f
+        })
+        .collect()
+}
+
+/// Installers, disk images and archives in ~/Downloads untouched for `downloads_days`; under 1G
+/// (bigger ones are listed one by one by `big_files`).
+fn old_downloads(home: &Path) -> Vec<Finding> {
+    const EXT: &[&str] = &[".iso", ".img", ".deb", ".rpm", ".appimage", ".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".tar.bz2", ".7z", ".run", ".exe", ".msi", ".dmg"];
+    let days = crate::config::get().downloads_days;
+    let dir = home.join("Downloads");
+    let mut old: Vec<(u64, PathBuf)> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            EXT.iter().any(|x| n.ends_with(x))
+        })
+        .filter_map(|e| {
+            let m = e.path().symlink_metadata().ok()?;
+            let b = m.blocks() * 512;
+            (m.is_file() && b < 1 << 30 && days_old(&m) >= days).then(|| (b, e.path()))
+        })
+        .collect();
+    let total: u64 = old.iter().map(|(b, _)| b).sum();
+    if total < MIN {
+        return vec![];
+    }
+    old.sort_by_key(|(b, _)| std::cmp::Reverse(*b));
+    let detail = old.iter().map(|(b, p)| format!("{:>8}  {}", human(*b), tilde(home, p))).collect::<Vec<_>>().join("\n");
+    let mut f = Finding::new("old-downloads", Severity::Warn, format!("{} installers/archives in ~/Downloads older than {days} days (review)", old.len()))
+        .detail(detail)
+        .bytes(total);
+    f.fix = Some(Fix::Trash(old.into_iter().map(|(_, p)| p).collect()));
+    vec![f]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn big_and_old_downloads() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        fs::create_dir_all(home.join("Downloads")).unwrap();
+        fs::create_dir_all(home.join(".hidden")).unwrap();
+        // real blocks, not sparse: du-style sizing must see them
+        let fill = |p: PathBuf, mb: usize| fs::write(p, vec![1u8; mb << 20]).unwrap();
+        fill(home.join("Downloads/old.iso"), 60);
+        fill(home.join("Downloads/notes.txt"), 60);
+        fill(home.join(".hidden/x.iso"), 60);
+        set_old(&home.join("Downloads/old.iso"));
+        set_old(&home.join("Downloads/notes.txt"));
+        let f = old_downloads(home);
+        assert_eq!(f.len(), 1);
+        assert!(matches!(&f[0].fix, Some(Fix::Trash(p)) if p == &[home.join("Downloads/old.iso")]));
+        assert!(big_files(home).is_empty()); // nothing reaches 1G
+    }
 
     #[test]
     fn delete_all_keeps_symlink_targets() {
