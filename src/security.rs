@@ -14,10 +14,20 @@ fn home() -> PathBuf {
 
 // ---- updates and kernel ----
 
-/// (total upgradable, security) from `apt-get -s upgrade` output.
+/// (total upgradable, security) from `apt-get -s upgrade` output. Total includes packages
+/// kept back (need `apt full-upgrade`) and phased updates, which have no "Inst" line.
 pub fn count_updates(sim: &str) -> (usize, usize) {
     let inst: Vec<&str> = sim.lines().filter(|l| l.starts_with("Inst ")).collect();
-    (inst.len(), inst.iter().filter(|l| l.contains("-security")).count())
+    let mut held = 0;
+    let mut in_list = false;
+    for l in sim.lines() {
+        if l.starts_with(' ') {
+            held += if in_list { l.split_whitespace().count() } else { 0 };
+        } else {
+            in_list = l.contains("have been kept back") || l.contains("deferred due to phasing");
+        }
+    }
+    (inst.len() + held, inst.iter().filter(|l| l.contains("-security")).count())
 }
 
 pub fn updates() -> Vec<Finding> {
@@ -33,7 +43,6 @@ pub fn updates() -> Vec<Finding> {
     }
 }
 
-/// Version-aware ordering for kernel strings like "6.8.0-149-generic".
 pub fn broken_packages() -> Vec<Finding> {
     let Some(text) = crate::pkg::broken() else { return vec![] };
     let detail: Vec<&str> = text.lines().take(10).collect();
@@ -44,6 +53,20 @@ pub fn broken_packages() -> Vec<Finding> {
     }]
 }
 
+/// Package lists not refreshed in two weeks: pending updates (security ones included) are invisible,
+/// and a repository that keeps failing to download shows up here too.
+pub fn package_metadata() -> Vec<Finding> {
+    let Some((age, cmd)) = crate::pkg::metadata_age() else { return vec![] };
+    let days = age / 86400;
+    if days < 14 {
+        return vec![Finding::ok("pkg-metadata", format!("Package lists refreshed {}", if days == 0 { "today".into() } else { format!("{days} days ago") }))];
+    }
+    vec![Finding::new("pkg-metadata", Severity::Warn, format!("Package lists last refreshed {days} days ago"))
+        .detail("Updates, including security fixes, can't be seen. If the refresh prints errors, a repository is failing: fix or remove it.")
+        .cmd(cmd)]
+}
+
+/// Version-aware ordering for kernel strings like "6.8.0-149-generic".
 fn vercmp(a: &str, b: &str) -> Ordering {
     fn parts(s: &str) -> Vec<u64> {
         s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
@@ -271,6 +294,10 @@ mod tests {
         let sim = "NOTE: sim\nInst libc6 [2.39-0ubuntu8.3] (2.39-0ubuntu8.4 Ubuntu:24.04/noble-security [amd64])\n\
                    Inst vim [2:9.1] (2:9.1.1 Ubuntu:24.04/noble-updates [amd64])\nConf libc6 (2.39)\n";
         assert_eq!(count_updates(sim), (2, 1));
+        let held = "The following packages have been kept back:\n  linux-generic linux-image-generic\n\
+                    The following upgrades have been deferred due to phasing:\n  gnome-shell\n\
+                    The following packages will be upgraded:\n  vim\nInst vim [2:9.1] (2:9.1.1 Ubuntu:24.04/noble-updates [amd64])\n";
+        assert_eq!(count_updates(held), (4, 0));
     }
 
     #[test]

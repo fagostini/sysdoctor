@@ -31,6 +31,12 @@ pub struct Config {
     pub disk_forecast: bool,
     /// Warn when a filesystem is predicted full within this many days
     pub disk_forecast_days: u64,
+    /// restic repository, for when $RESTIC_REPOSITORY isn't set (the timer, tray and app menu don't see shell rc files)
+    pub restic_repo: Option<String>,
+    /// borg repository, for when $BORG_REPO isn't set
+    pub borg_repo: Option<String>,
+    /// Installers and archives in ~/Downloads untouched this many days are listed
+    pub downloads_days: u64,
 }
 
 impl Default for Config {
@@ -48,6 +54,9 @@ impl Default for Config {
             cert_paths: vec![],
             disk_forecast: true,
             disk_forecast_days: 30,
+            restic_repo: None,
+            borg_repo: None,
+            downloads_days: 60,
         }
     }
 }

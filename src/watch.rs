@@ -19,12 +19,20 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Identity of a problem across runs. Digits are stripped so "91% full" -> "92% full" isn't "new";
-/// severity is kept so warn -> crit re-notifies.
-// ponytail: digit stripping also merges e.g. /mnt/disk2 and /mnt/disk3; add a per-finding key if that bites.
+/// Identity of a problem across runs. Measurements (words starting with a digit, like "91%",
+/// "71°C", "26") lose their digits, so "91% full" -> "92% full" isn't "new". Digits inside names
+/// stay: /mnt/disk2 and /mnt/disk3, BAT0 and BAT1 are different problems. Severity is kept so
+/// warn -> crit re-notifies.
 pub fn key(f: &Finding) -> String {
-    let t: String = f.title.chars().filter(|c| !c.is_ascii_digit()).collect();
-    format!("{}|{:?}|{t}", f.id, f.severity)
+    let t: Vec<String> = f
+        .title
+        .split(' ')
+        .map(|w| {
+            let measure = w.trim_start_matches(['~', '(', '+', '-']).starts_with(|c: char| c.is_ascii_digit());
+            if measure { w.chars().filter(|c| !c.is_ascii_digit()).collect() } else { w.to_string() }
+        })
+        .collect();
+    format!("{}|{:?}|{}", f.id, f.severity, t.join(" "))
 }
 
 pub fn new_problems<'a>(prev: &HashSet<String>, findings: &'a [Finding]) -> Vec<&'a Finding> {
@@ -83,7 +91,17 @@ pub fn notify_interactive(urgency: &str, title: &str, body: &str) {
 }
 
 fn open_report() {
-    open_in_terminal("check");
+    open_gui_or_terminal("check");
+}
+
+/// The report window when this binary has it, else `sysdoctor <args>` in a terminal. Decided at
+/// run time: the binary now at our path may be a rebuild without `gui`, whose `gui` exits 2.
+/// Blocks until the window or terminal closes.
+pub fn open_gui_or_terminal(args: &str) {
+    let gui = crate::finding::exe().and_then(|exe| Command::new(exe).arg("gui").status());
+    if !gui.is_ok_and(|s| s.success()) {
+        open_in_terminal(args);
+    }
 }
 
 /// Run `sysdoctor <args>` in a new terminal window, which waits for Enter before closing.
@@ -93,13 +111,36 @@ pub fn open_in_terminal(args: &str) {
 }
 
 /// Run a shell command in a new terminal window, which waits for Enter before closing.
+/// Tries the first terminal that exists. Waits for it: when called from the notification's
+/// transient unit, exiting early would kill the terminal.
 fn run_in_terminal(script: &str) {
-    // One string after -e: understood by terminator, gnome-terminal and xterm alike.
-    let script = script.replace('\'', "'\\''");
-    let cmd = format!("sh -c '{script}; printf \"\\nPress Enter to close\"; read _'");
-    // ponytail: Debian/Ubuntu/Mint alternatives link; add a config knob if other distros need it.
-    // wait: when called from the notification's transient unit, exiting early would kill the terminal
-    let _ = Command::new("x-terminal-emulator").args(["-e", &cmd]).status();
+    let script = format!("{script}; printf '\\nPress Enter to close'; read _");
+    // (terminal, arguments before the command, command as one string): x-terminal-emulator may be
+    // terminator, which wants one string after -e; the rest take the command as separate arguments.
+    const TERMS: &[(&str, &[&str], bool)] = &[
+        ("xdg-terminal-exec", &[], false),
+        ("x-terminal-emulator", &["-e"], true),
+        ("gnome-terminal", &["--wait", "--"], false),
+        ("konsole", &["-e"], false),
+        ("xfce4-terminal", &["-x"], false),
+        ("kitty", &[], false),
+        ("alacritty", &["-e"], false),
+        ("xterm", &["-e"], false),
+    ];
+    for (bin, pre, one_string) in TERMS {
+        let mut c = Command::new(bin);
+        c.args(*pre);
+        if *one_string {
+            c.arg(format!("sh -c {}", crate::finding::sh_quote(&script)));
+        } else {
+            c.args(["sh", "-c", &script]);
+        }
+        match c.status() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            _ => return,
+        }
+    }
+    eprintln!("sysdoctor: no terminal emulator found");
 }
 
 /// Silence notifications for `hours` (0 = unsnooze).
@@ -107,29 +148,66 @@ pub fn snooze(hours: u64) -> io::Result<()> {
     fs::write(state_dir()?.join("snooze-until"), (now() + hours * 3600).to_string())
 }
 
-fn snoozed() -> bool {
+/// End of the current snooze (Unix seconds), if one is active.
+pub fn snoozed_until() -> Option<u64> {
     state_dir()
         .ok()
         .and_then(|d| fs::read_to_string(d.join("snooze-until")).ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .is_some_and(|t| t > now())
+        .filter(|t| *t > now())
+}
+
+/// Last `watch` result, for the tray: it can show this instead of running every check itself.
+#[derive(Serialize, Deserialize)]
+pub struct Status {
+    pub ts: u64,
+    /// (severity, title, key) of each problem
+    pub problems: Vec<(Severity, String, String)>,
+    pub ignored: usize,
+}
+
+/// The status `watch` saved, if it is at most `max_age` seconds old.
+pub fn recent_status(max_age: u64) -> Option<Status> {
+    let s: Status = serde_json::from_str(&fs::read_to_string(state_dir().ok()?.join("status.json")).ok()?).ok()?;
+    (now().saturating_sub(s.ts) <= max_age).then_some(s)
 }
 
 /// Notify about problems not present last run, then save current state.
-/// While snoozed, state still updates: problems that appear during a snooze stay silent.
-pub fn watch(findings: &[Finding]) -> io::Result<()> {
-    let path = state_dir()?.join("last.json");
+/// While snoozed only critical problems notify. The others are left out of the saved state, so
+/// they count as new, and notify, once the snooze ends.
+pub fn watch(findings: &[Finding], ignored: usize) -> io::Result<()> {
+    let dir = state_dir()?;
+    let path = dir.join("last.json");
     let prev: HashSet<String> = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    if !snoozed() {
-        notify(&new_problems(&prev, findings));
-    }
-    let cur: Vec<String> = findings.iter().filter(|f| f.severity != Severity::Ok).map(key).collect();
-    fs::write(&path, serde_json::to_string(&cur)?)
+    let snoozed = snoozed_until().is_some();
+    let (shown, held): (Vec<&Finding>, Vec<&Finding>) = new_problems(&prev, findings).into_iter().partition(|f| !snoozed || f.severity == Severity::Crit);
+    notify(&shown);
+    let held: HashSet<String> = held.into_iter().map(key).collect();
+    let cur: Vec<String> = findings.iter().filter(|f| f.severity != Severity::Ok).map(key).filter(|k| !held.contains(k)).collect();
+    fs::write(&path, serde_json::to_string(&cur)?)?;
+    let problems = findings.iter().filter(|f| f.severity != Severity::Ok).map(|f| (f.severity, f.title.clone(), key(f))).collect();
+    fs::write(dir.join("status.json"), serde_json::to_string(&Status { ts: now(), problems, ignored })?)
 }
 
 /// One ExecStart= word: double-quoted, with systemd's specifier (%) and variable ($) expansion escaped.
 fn systemd_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$"))
+}
+
+/// Disable the timer and delete its units.
+pub fn uninstall() -> io::Result<()> {
+    let dir = xdg("XDG_CONFIG_HOME", ".config").ok_or(io::ErrorKind::NotFound)?.join("systemd/user");
+    // fails harmlessly when the timer was never enabled
+    let _ = run("systemctl", &["--user", "disable", "--now", "sysdoctor.timer"]);
+    for f in ["sysdoctor.timer", "sysdoctor.service"] {
+        match fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    let _ = run("systemctl", &["--user", "daemon-reload"]);
+    println!("Removed the hourly timer. History in {} is kept; delete it if you like.", state_dir()?.display());
+    Ok(())
 }
 
 pub fn install() -> io::Result<()> {
@@ -205,9 +283,17 @@ fn trend_table(samples: &[Metrics]) -> BTreeMap<String, (f64, u64, f64, u64)> {
     t
 }
 
-pub fn trends() -> io::Result<()> {
+pub fn trends(json: bool) -> io::Result<()> {
     record_metrics()?;
     let samples = load_jsonl::<Metrics>(&state_dir()?.join("trends.jsonl"));
+    if json {
+        let t: BTreeMap<String, serde_json::Value> = trend_table(&samples)
+            .into_iter()
+            .map(|(k, (v0, t0, v1, t1))| (k, serde_json::json!({ "first": v0, "first_ts": t0, "last": v1, "last_ts": t1 })))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&t)?);
+        return Ok(());
+    }
     if samples.len() < 2 {
         println!("Not enough history yet ({} sample). The timer (`sysdoctor watch --install`) records one daily.", samples.len());
         // smartctl needs root and the timer runs as you, so wear is only tracked if the history was recorded as root
@@ -262,6 +348,12 @@ fn measure(home: &Path) -> BTreeMap<String, u64> {
     m
 }
 
+/// Daily growth snapshots recorded so far (read only).
+#[cfg(feature = "gui")]
+pub fn history() -> Vec<Snap> {
+    state_dir().map(|d| load(&d.join("growth.jsonl"))).unwrap_or_default()
+}
+
 fn load(path: &Path) -> Vec<Snap> {
     fs::File::open(path)
         .map(|f| io::BufReader::new(f).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str(&l).ok()).collect())
@@ -282,15 +374,26 @@ pub fn snapshot(home: &Path) -> io::Result<Vec<Snap>> {
     Ok(snaps)
 }
 
-/// Days until `free` bytes are used up at the rate seen between two samples. None if not growing.
-fn days_until_full(used0: u64, t0: u64, used1: u64, t1: u64, free: u64) -> Option<f64> {
-    let days = t1.checked_sub(t0)? as f64 / 86400.0;
-    let rate = (used1 as f64 - used0 as f64) / days;
-    (days > 0.0 && rate > 0.0).then(|| free as f64 / rate)
+/// Growth in bytes/day: least-squares slope through (timestamp, used) samples, so one big
+/// download or deletion doesn't swing the forecast like a first-vs-last difference would.
+/// None if fewer than two distinct timestamps.
+fn growth_per_day(points: &[(u64, u64)]) -> Option<f64> {
+    let n = points.len() as f64;
+    let (mx, my) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 as f64 / n, y + p.1 as f64 / n));
+    let (cov, var) = points.iter().fold((0.0, 0.0), |(c, v), p| {
+        let dx = p.0 as f64 - mx;
+        (c + dx * (p.1 as f64 - my), v + dx * dx)
+    });
+    (var > 0.0).then(|| cov / var * 86400.0)
+}
+
+/// Days until `free` bytes are used up at `per_day`. None if not growing.
+fn days_until_full(per_day: f64, free: u64) -> Option<f64> {
+    (per_day > 0.0).then(|| free as f64 / per_day)
 }
 
 /// "/ full in ~N days" from the daily growth history (read only: the timer does the measuring).
-// ponytail: two-point rate over >=7 days; least-squares fit if one-off bursts cause false alarms.
+/// Fits the last 30 days of samples, once they span at least 7 days.
 pub fn disk_forecast() -> Vec<Finding> {
     let cfg = crate::config::get();
     if !cfg.disk_forecast {
@@ -299,20 +402,23 @@ pub fn disk_forecast() -> Vec<Finding> {
     let Ok(dir) = state_dir() else { return vec![] };
     let snaps = load(&dir.join("growth.jsonl"));
     let Some(cur) = snaps.last() else { return vec![] };
-    let Some(base) = snaps.iter().rev().find(|s| s.ts + 7 * 86400 <= cur.ts) else { return vec![] };
+    if !snaps.iter().any(|s| s.ts + 7 * 86400 <= cur.ts) {
+        return vec![];
+    }
+    let recent: Vec<&Snap> = snaps.iter().filter(|s| s.ts + 30 * 86400 >= cur.ts).collect();
     let mut out = vec![];
-    for (k, &used1) in &cur.sizes {
+    for k in cur.sizes.keys() {
         let Some(mp) = k.strip_prefix("mount ") else { continue };
-        let Some(&used0) = base.sizes.get(k) else { continue };
+        let points: Vec<(u64, u64)> = recent.iter().filter_map(|s| Some((s.ts, *s.sizes.get(k)?))).collect();
+        let Some(per_day) = growth_per_day(&points) else { continue };
         let Ok(st) = nix::sys::statvfs::statvfs(mp) else { continue };
         let free = st.blocks_available() * st.fragment_size();
-        let Some(days) = days_until_full(used0, base.ts, used1, cur.ts, free) else { continue };
+        let Some(days) = days_until_full(per_day, free) else { continue };
         if days <= cfg.disk_forecast_days as f64 {
-            let per_day = (used1 - used0) as f64 / ((cur.ts - base.ts) as f64 / 86400.0);
             out.push(
                 Finding::new("disk-forecast", Severity::Warn, format!("{mp} full in ~{:.0} days", days.max(1.0)))
                     .detail(format!("growing {}/day, {} free", human(per_day as u64), human(free)))
-                    .cmd("sysdoctor clean"),
+                    .cmd(crate::finding::self_cmd("clean")),
             );
         }
     }
@@ -320,7 +426,7 @@ pub fn disk_forecast() -> Vec<Finding> {
 }
 
 /// Size change per key, biggest growth first. Keys missing on one side count as 0.
-fn deltas(old: &BTreeMap<String, u64>, new: &BTreeMap<String, u64>) -> Vec<(String, i64)> {
+pub fn deltas(old: &BTreeMap<String, u64>, new: &BTreeMap<String, u64>) -> Vec<(String, i64)> {
     let keys: HashSet<&String> = old.keys().chain(new.keys()).collect();
     let mut v: Vec<(String, i64)> = keys
         .into_iter()
@@ -332,7 +438,7 @@ fn deltas(old: &BTreeMap<String, u64>, new: &BTreeMap<String, u64>) -> Vec<(Stri
 }
 
 /// Compare the latest snapshot to one at least `days` older. Measures only if no snapshot today.
-pub fn growth(home: &Path, days: u64) -> io::Result<()> {
+pub fn growth(home: &Path, days: u64, json: bool) -> io::Result<()> {
     let path = state_dir()?.join("growth.jsonl");
     if load(&path).last().is_none_or(|s| now().saturating_sub(s.ts) >= 20 * 3600) {
         eprintln!("Measuring {} (can take minutes on a cold cache)...", home.display());
@@ -342,13 +448,18 @@ pub fn growth(home: &Path, days: u64) -> io::Result<()> {
     let cutoff = cur.ts.saturating_sub(days * 86400);
     // newest snapshot at least `days` older, else the oldest we have
     let base = snaps.iter().rev().find(|s| s.ts <= cutoff).unwrap_or(&snaps[0]);
+    let age = (cur.ts - base.ts) as f64 / 86400.0;
+    let d = deltas(&base.sizes, &cur.sizes);
+    if json {
+        let changes: Vec<_> = d.iter().map(|(k, b)| serde_json::json!({ "path": k, "bytes": b })).collect();
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "days": age, "changes": changes }))?);
+        return Ok(());
+    }
     if std::ptr::eq(base, cur) {
         println!("Only one snapshot so far. The timer (`sysdoctor watch --install`) records one daily.");
         return Ok(());
     }
-    let age = (cur.ts - base.ts) as f64 / 86400.0;
     println!("Changes over the last {age:.1} days:");
-    let d = deltas(&base.sizes, &cur.sizes);
     for (k, b) in d.iter().filter(|(_, b)| b.unsigned_abs() >= 1 << 20).take(15) {
         let sign = if *b > 0 { "+" } else { "-" };
         println!("  {sign}{:>8}  {k}", human(b.unsigned_abs()));
@@ -363,11 +474,18 @@ mod tests {
     #[test]
     fn forecast_math() {
         let d = 86400;
-        // 1G/day growth, 10G free -> 10 days
-        assert_eq!(days_until_full(0, 0, 10 << 30, 10 * d, 10 << 30), Some(10.0));
-        assert_eq!(days_until_full(5, 0, 5, 10 * d, 100), None); // flat
-        assert_eq!(days_until_full(9, 0, 5, 10 * d, 100), None); // shrinking
-        assert_eq!(days_until_full(0, d, 5, d, 100), None); // same timestamp
+        let g = 1u64 << 30;
+        // steady 1G/day, 10G free -> 10 days
+        let steady: Vec<(u64, u64)> = (0..10).map(|i| (i * d, i * g)).collect();
+        let per_day = growth_per_day(&steady).unwrap();
+        assert!((per_day - g as f64).abs() < 1.0);
+        assert_eq!(days_until_full(per_day, 10 * g).map(f64::round), Some(10.0));
+        // flat for 10 days, then one 5G download on the last day: the fit is well below 5G/day
+        let burst: Vec<(u64, u64)> = (0..11).map(|i| (i * d, if i == 10 { 5 * g } else { 0 })).collect();
+        assert!(growth_per_day(&burst).unwrap() < g as f64);
+        assert_eq!(days_until_full(0.0, 100), None); // flat
+        assert_eq!(days_until_full(-5.0, 100), None); // shrinking
+        assert_eq!(growth_per_day(&[(d, 0), (d, 5)]), None); // same timestamp
     }
 
     #[test]
@@ -384,6 +502,13 @@ mod tests {
         assert_eq!(got, ["ntp"]);
         let esc = [f("disk-full", Severity::Crit, "/ is 98% full")]; // escalation re-notifies
         assert_eq!(new_problems(&prev, &esc).len(), 1);
+        // digits in names are identity, digits in measurements aren't
+        let k = |t: &str| key(&f("x", Severity::Warn, t));
+        assert_ne!(k("/mnt/disk2 is 91% full"), k("/mnt/disk3 is 91% full"));
+        assert_ne!(k("BAT0 health 70%"), k("BAT1 health 70%"));
+        assert_eq!(k("/dev/nvme0n1 running hot: 71°C"), k("/dev/nvme0n1 running hot: 68°C"));
+        assert_eq!(k("26 error patterns this boot, 5 new"), k("31 error patterns this boot, 2 new"));
+        assert_eq!(k("/ full in ~12 days"), k("/ full in ~9 days"));
     }
 
     #[test]

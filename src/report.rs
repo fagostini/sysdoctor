@@ -32,16 +32,41 @@ fn gpus() -> Vec<String> {
         .collect()
 }
 
+/// Replace `needle` only where it stands alone, not inside a longer word or path component: user
+/// "dev" must not turn /dev/sda into /<user>/sda, host "debian" must not touch debian-security.
+/// `path`: the needle is a path, so a following '/' still counts as a boundary.
+fn replace_word(s: &str, needle: &str, repl: &str, path: bool) -> String {
+    let joins = |c: Option<char>, slash_ok: bool| c.is_some_and(|c| c.is_alphanumeric() || "-_".contains(c) || (c == '/' && !slash_ok));
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for (i, _) in s.match_indices(needle) {
+        if joins(s[..i].chars().next_back(), false) || joins(s[i + needle.len()..].chars().next(), path) {
+            continue;
+        }
+        out.push_str(&s[last..i]);
+        out.push_str(repl);
+        last = i + needle.len();
+    }
+    out + &s[last..]
+}
+
 /// Replace identifying strings: home path, user name, host names, IPv4/IPv6, MAC and email addresses.
 fn scrub(text: &str, home: &str, user: &str, hosts: &[&str]) -> String {
     let mut s = text.to_string();
+    if home.len() >= 2 {
+        s = replace_word(&s, home, "~", true);
+    }
+    if user.len() >= 2 {
+        // removable media mount under the user name: a path component, which replace_word leaves alone
+        s = s.replace(&format!("/media/{user}/"), "/media/<user>/");
+    }
     // longest first, so a host name containing the user name is replaced whole
-    let mut names = vec![(home, "~"), (user, "<user>")];
+    let mut names = vec![(user, "<user>")];
     names.extend(hosts.iter().map(|h| (*h, "<host>")));
     names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
     for (needle, repl) in names {
         if needle.len() >= 2 {
-            s = s.replace(needle, repl);
+            s = replace_word(&s, needle, repl, false);
         }
     }
     let ip = |t: &str| {
@@ -220,5 +245,9 @@ mod tests {
         let t = "addr fe80::1c2b:3aff:fe4d:5e6f%wlp2s0 net 2001:db8:0:0:0:0:0:1/64 v4 10.1.2.3/24 at 12:30:45 by <bob@example.org>, std::io";
         let s = scrub(t, "/home/fed", "fed", &["laptop"]);
         assert_eq!(s, "addr <ip>%wlp2s0 net <ip>/64 v4 <ip>/24 at 12:30:45 by <<email>>, std::io");
+        // short names stay whole words: no damage to paths, packages or longer names
+        let t = "/dev/sda on /run/media/dev/USB, debian-security, user dev, host debian; /home/dev/x /home/devops";
+        let s = scrub(t, "/home/dev", "dev", &["debian"]);
+        assert_eq!(s, "/dev/sda on /run/media/<user>/USB, debian-security, user <user>, host <host>; ~/x /home/devops");
     }
 }

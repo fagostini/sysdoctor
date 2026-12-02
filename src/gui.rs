@@ -1,5 +1,5 @@
 //! `sysdoctor gui`: GTK4 window with the full report, fix buttons, ignore, cleanup and copy-report.
-use crate::finding::{human, printable, sh_quote, Finding, Fix, Severity};
+use crate::finding::{human, printable, read_only, sh_quote, Finding, Fix, Severity};
 use crate::{config, report};
 use gtk::{gio, glib};
 use gtk4 as gtk;
@@ -18,8 +18,10 @@ const CSS: &str = ".crit { color: #e01b24; } .warn { color: #e5a50a; } .ok { col
 #[derive(Clone)]
 struct Ui {
     window: gtk::ApplicationWindow,
+    stack: gtk::Stack,
     health: gtk::Box,
     clean: gtk::Box,
+    history: gtk::Box,
     clean_bar: gtk::Box,
     status: gtk::Label,
     spinner: gtk::Spinner,
@@ -63,8 +65,11 @@ fn clear(b: &gtk::Box) {
     }
 }
 
-fn sev_class(s: Severity) -> (&'static str, &'static str) {
-    match s {
+fn sev_class(f: &Finding) -> (&'static str, &'static str) {
+    if f.is_skipped() {
+        return ("dialog-information-symbolic", "dim-label");
+    }
+    match f.severity {
         Severity::Crit => ("dialog-error-symbolic", "crit"),
         Severity::Warn => ("dialog-warning-symbolic", "warn"),
         Severity::Ok => ("emblem-ok-symbolic", "ok"),
@@ -108,6 +113,7 @@ fn build(app: &gtk::Application, checks: Checks, cleanups: Cleanups) {
     clean_bar.set_margin_end(14);
     clean_bar.set_margin_top(10);
     let (health, clean) = (page("health", "Health", &gtk::Box::new(gtk::Orientation::Vertical, 0)), page("clean", "Cleanup", &clean_bar));
+    let history = page("history", "History", &gtk::Box::new(gtk::Orientation::Vertical, 0));
     let status = gtk::Label::builder().xalign(0.0).margin_start(14).margin_end(14).margin_top(6).margin_bottom(6).build();
     status.add_css_class("dim-label");
     status.set_hexpand(true);
@@ -140,7 +146,7 @@ fn build(app: &gtk::Application, checks: Checks, cleanups: Cleanups) {
     root.append(&footer);
     window.set_child(Some(&root));
 
-    let ui = Ui { window, health, clean, clean_bar, status, spinner, refresh, report: Rc::default(), term, term_pane, running: Rc::default(), picked: Rc::default(), checks, cleanups };
+    let ui = Ui { window, stack, health, clean, history, clean_bar, status, spinner, refresh, report: Rc::default(), term, term_pane, running: Rc::default(), picked: Rc::default(), checks, cleanups };
     let u = ui.clone();
     hide.connect_clicked(move |_| u.term_pane.set_visible(u.running.get()));
     let u = ui.clone();
@@ -157,8 +163,46 @@ fn build(app: &gtk::Application, checks: Checks, cleanups: Cleanups) {
         u.window.clipboard().set_text(&u.report.borrow());
         u.status.set_text("Report copied to clipboard");
     });
+    let refresh_action = gio::SimpleAction::new("refresh", None);
+    let u = ui.clone();
+    refresh_action.connect_activate(move |_, _| {
+        if u.refresh.is_sensitive() {
+            u.reload();
+        }
+    });
+    ui.window.add_action(&refresh_action);
+    app.set_accels_for_action("win.refresh", &["<Control>r", "F5"]);
+    app.set_accels_for_action("window.close", &["<Control>w", "<Control>q"]);
     ui.window.present();
     ui.reload();
+}
+
+/// Ignore pattern for one finding: the longest digit-free stretch of its title, so "/ is 91% full"
+/// still matches tomorrow at 92%. Patterns are substrings of "id title", see config::is_ignored.
+// ponytail: falls back to the whole title when no stretch is long enough to be specific
+fn ignore_one(f: &Finding) -> String {
+    let t = f.title.to_lowercase();
+    let best = t.split(|c: char| c.is_ascii_digit()).map(str::trim).max_by_key(|s| s.len()).unwrap_or("");
+    if best.len() >= 12 { best.to_string() } else { t }
+}
+
+/// Line chart of one series, scaled to its own min..max so slow growth is visible.
+fn sparkline(points: Vec<(f64, f64)>) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder().content_height(48).hexpand(true).build();
+    area.set_draw_func(move |_, cr, w, h| {
+        let (x0, x1) = (points[0].0, points[points.len() - 1].0);
+        let (lo, hi) = points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+        let (w, h) = (w as f64, h as f64 - 4.0);
+        let x = |t: f64| if x1 > x0 { (t - x0) / (x1 - x0) * w } else { w / 2.0 };
+        let y = |v: f64| if hi > lo { 2.0 + h - (v - lo) / (hi - lo) * h } else { 2.0 + h / 2.0 };
+        cr.set_source_rgb(0.21, 0.52, 0.89);
+        cr.set_line_width(2.0);
+        for (i, p) in points.iter().enumerate() {
+            if i == 0 { cr.move_to(x(p.0), y(p.1)) } else { cr.line_to(x(p.0), y(p.1)) }
+        }
+        let _ = cr.stroke();
+    });
+    area
 }
 
 impl Ui {
@@ -185,6 +229,7 @@ impl Ui {
             *ui.report.borrow_mut() = report::report(&f);
             let n = ui.render_health(f, ignored);
             ui.status.set_text("Scanning for reclaimable space…");
+            ui.render_history();
             ui.render_clean(clean.await.unwrap_or_default());
             let when = glib::DateTime::now_local().and_then(|t| t.format("%H:%M")).map(|s| s.to_string()).unwrap_or_default();
             let probs = match n {
@@ -206,7 +251,7 @@ impl Ui {
         match pick {
             Some(c) => top.append(c),
             None => {
-                let (icon, class) = sev_class(f.severity);
+                let (icon, class) = sev_class(f);
                 let img = gtk::Image::from_icon_name(icon);
                 img.add_css_class(class);
                 top.append(&img);
@@ -234,9 +279,20 @@ impl Ui {
             });
             top.append(&b);
         } else if pick.is_none() {
-            if f.fix.is_some() {
-                let b = gtk::Button::with_label("Run…");
+            if matches!(f.id, "disk-full" | "disk-forecast") {
+                // the fix is the cleanup list: it's one tab away
+                let b = gtk::Button::with_label("Clean up…");
                 b.add_css_class("suggested-action");
+                b.set_valign(gtk::Align::Center);
+                let ui = self.clone();
+                b.connect_clicked(move |_| ui.stack.set_visible_child_name("clean"));
+                top.append(&b);
+            } else if let Some(Fix::Command(c)) = &f.fix {
+                let show = read_only(c);
+                let b = gtk::Button::with_label(if show { "Show" } else { "Run…" });
+                if !show {
+                    b.add_css_class("suggested-action");
+                }
                 b.set_valign(gtk::Align::Center);
                 let (ui, f) = (self.clone(), f.clone());
                 b.connect_clicked(move |_| {
@@ -245,16 +301,9 @@ impl Ui {
                 });
                 top.append(&b);
             }
-            let b = gtk::Button::with_label("Ignore");
-            b.set_valign(gtk::Align::Center);
-            let pattern = format!("id:{}", f.id);
-            b.set_tooltip_text(Some(&format!("Mute all \"{}\" findings (undo: sysdoctor ignore --remove {pattern})", f.id)));
-            let ui = self.clone();
-            b.connect_clicked(move |_| match config::add_ignore(&pattern) {
-                Ok(()) => ui.reload(),
-                Err(e) => ui.status.set_text(&format!("ignore failed: {e}")),
-            });
-            top.append(&b);
+            if !f.is_skipped() {
+                top.append(&self.ignore_button(f));
+            }
         }
         body.append(&top);
         if !f.detail.is_empty() {
@@ -301,12 +350,74 @@ impl Ui {
         frame
     }
 
+    /// "Ignore" with a choice: just this finding, or every finding of its kind.
+    fn ignore_button(&self, f: &Finding) -> gtk::MenuButton {
+        let pick = vbox(4, 6);
+        let pop = gtk::Popover::builder().child(&pick).build();
+        for (label, pattern) in [("Ignore this one".to_string(), ignore_one(f)), (format!("Ignore all \"{}\" findings", f.id), format!("id:{}", f.id))] {
+            let b = gtk::Button::with_label(&label);
+            b.add_css_class("flat");
+            b.set_tooltip_text(Some(&format!("Undo: Stop ignoring, or sysdoctor ignore --remove {}", sh_quote(&pattern))));
+            let (ui, pop) = (self.clone(), pop.clone());
+            b.connect_clicked(move |_| {
+                pop.popdown();
+                match config::add_ignore(&pattern) {
+                    Ok(()) => ui.reload(),
+                    Err(e) => ui.status.set_text(&format!("ignore failed: {e}")),
+                }
+            });
+            pick.append(&b);
+        }
+        gtk::MenuButton::builder().label("Ignore").popover(&pop).valign(gtk::Align::Center).build()
+    }
+
+    fn render_history(&self) {
+        clear(&self.history);
+        let snaps = crate::watch::history();
+        let (Some(first), Some(cur)) = (snaps.first(), snaps.last()) else { return self.history.append(&label("No history yet. The timer (sysdoctor watch --install) records one snapshot a day.")) };
+        if std::ptr::eq(first, cur) {
+            return self.history.append(&label("One snapshot so far. The timer (sysdoctor watch --install) records one a day; check back tomorrow."));
+        }
+        let days = (cur.ts - first.ts) as f64 / 86400.0;
+        let cap = label(&format!("Disk usage over {days:.0} days"));
+        cap.add_css_class("caption");
+        self.history.append(&cap);
+        for (k, used) in cur.sizes.iter().filter(|(k, _)| k.starts_with("mount ")) {
+            let points: Vec<(f64, f64)> = snaps.iter().filter_map(|s| Some((s.ts as f64, *s.sizes.get(k)? as f64))).collect();
+            let (lo, hi) = points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+            self.history.append(&label(&format!("{}  ·  {} used  (range {} – {})", &k[6..], human(*used), human(lo as u64), human(hi as u64))));
+            if points.len() >= 2 {
+                self.history.append(&sparkline(points));
+            }
+        }
+        // what grew in home over the last week (or since the first snapshot)
+        let base = snaps.iter().rev().find(|s| s.ts + 7 * 86400 <= cur.ts).unwrap_or(first);
+        let grew: Vec<String> = crate::watch::deltas(&base.sizes, &cur.sizes)
+            .into_iter()
+            .filter(|(k, b)| !k.starts_with("mount ") && b.unsigned_abs() >= 1 << 20)
+            .take(10)
+            .map(|(k, b)| format!("{}{:>9}  {k}", if b > 0 { "+" } else { "-" }, human(b.unsigned_abs())))
+            .collect();
+        let cap = label(&format!("Changes in your home over {:.0} days", (cur.ts - base.ts) as f64 / 86400.0));
+        cap.add_css_class("caption");
+        cap.set_margin_top(12);
+        self.history.append(&cap);
+        let list = label(if grew.is_empty() { "No changes over 1M." } else { "" });
+        if !grew.is_empty() {
+            list.set_text(&grew.join("\n"));
+            list.add_css_class("cmd");
+        }
+        self.history.append(&list);
+    }
+
     /// Returns the number of problems shown.
     fn render_health(&self, mut f: Vec<Finding>, ignored: Vec<Finding>) -> usize {
         clear(&self.health);
         f.sort_by_key(|f| std::cmp::Reverse(f.severity));
-        let (problems, ok): (Vec<_>, Vec<_>) = f.into_iter().partition(|f| f.severity != Severity::Ok);
-        if problems.is_empty() {
+        // skipped checks that can be enabled get a card too, so their install command has a button
+        let (problems, ok): (Vec<_>, Vec<_>) = f.into_iter().partition(|f| f.actionable());
+        let count = problems.iter().filter(|f| f.severity != Severity::Ok).count();
+        if count == 0 {
             let l = gtk::Label::new(Some("All checks passed"));
             l.add_css_class("title");
             l.add_css_class("ok");
@@ -330,7 +441,7 @@ impl Ui {
             let title = format!("Ignored ({})", ignored.len());
             self.health.append(&gtk::Expander::builder().label(title).child(&list).expanded(true).build());
         }
-        problems.len()
+        count
     }
 
     fn render_clean(&self, mut items: Vec<Finding>) {
@@ -433,15 +544,19 @@ impl Ui {
             // in full: what is confirmed must be exactly what runs
             cmds.iter().for_each(|c| detail += &format!("  {}\n", printable(c)));
         }
+        let bytes: u64 = items.iter().filter_map(|(f, _)| f.bytes).sum();
+        let message = if bytes > 0 { format!("Apply fix? Frees about {}", human(bytes)) } else { "Apply fix?".to_string() };
+        // commands that only show information run without asking
+        let show_only = to_trash.is_empty() && to_delete.is_empty() && cmds.iter().all(|c| read_only(c));
         let ask = gtk::AlertDialog::builder()
             .modal(true)
-            .message("Apply fix?")
+            .message(message)
             .detail(detail.trim_end())
             .buttons(["Cancel", "Apply"])
             .cancel_button(0)
             .default_button(1)
             .build();
-        if ask.choose_future(Some(&self.window)).await != Ok(1) {
+        if !show_only && ask.choose_future(Some(&self.window)).await != Ok(1) {
             return;
         }
         self.busy("Applying…");

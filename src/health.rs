@@ -20,7 +20,7 @@ fn mtime(p: &Path) -> Option<u64> {
 }
 
 /// Where a filesystem with this UUID is mounted, if it is.
-fn mount_of_uuid(uuid: &str) -> Option<PathBuf> {
+pub fn mount_of_uuid(uuid: &str) -> Option<PathBuf> {
     let dev = fs::canonicalize(format!("/dev/disk/by-uuid/{uuid}")).ok()?;
     let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
     mounts.lines().find_map(|l| {
@@ -30,6 +30,10 @@ fn mount_of_uuid(uuid: &str) -> Option<PathBuf> {
         (fs::canonicalize(d).ok()? == dev).then(|| PathBuf::from(mp.replace("\\040", " ")))
     })
 }
+
+/// Note prefix for a tool sysdoctor can't read unattended by design (no stored password):
+/// reported as skipped, not as a missing backup.
+const SKIP: &str = "skipped: ";
 
 /// (tool, newest backup timestamp, note) for each backup tool found.
 fn backups() -> Vec<(&'static str, Option<u64>, String)> {
@@ -61,14 +65,28 @@ fn backups() -> Vec<(&'static str, Option<u64>, String)> {
             .into_iter()
             .find(|b| run(b, &["--version"]).is_some());
         // timeout: a remote repository on a slow or absent network must not stall the check
-        let list = bin.and_then(|b| run("timeout", &["30", b, "snapshot", "list", "--all", "--json", "--config-file", &kcfg.to_string_lossy()]));
+        let res = bin.and_then(|b| {
+            std::process::Command::new("timeout")
+                .args(["30", b, "snapshot", "list", "--all", "--json", "--config-file", &kcfg.to_string_lossy()])
+                .output()
+                .ok()
+        });
+        // kopia's own reason ("host is down", "invalid password") beats a guess
+        let why = res.as_ref().and_then(|o| String::from_utf8_lossy(&o.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()));
+        let list = res.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         match list {
             Some(j) => {
                 let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_default();
                 let newest = v.as_array().into_iter().flatten().filter_map(|s| s["endTime"].as_str()).max().and_then(epoch);
                 out.push(("Kopia", newest, String::new()));
             }
-            None => out.push(("Kopia", None, "repository not reachable (offline, or password not stored)".into())),
+            // kopia keeps the password next to its config unless told not to (or it's in a keyring)
+            None if !home.join(".config/kopia/repository.config.kopia-password").exists() => out.push((
+                "Kopia",
+                None,
+                format!("{SKIP}password not stored, so snapshots can't be listed unattended. Reconnect without --persist-credentials=false, or `sysdoctor ignore \"kopia\"`"),
+            )),
+            None => out.push(("Kopia", None, format!("repository not reachable: {}", why.unwrap_or_else(|| "no output".into())))),
         }
     }
     out.extend(restic());
@@ -109,10 +127,11 @@ fn local_repo(repo: &str) -> Option<PathBuf> {
     p.starts_with('/').then(|| PathBuf::from(p))
 }
 
-/// restic via $RESTIC_REPOSITORY(_FILE). Local repos: newest file in snapshots/ (no password needed).
+/// restic via $RESTIC_REPOSITORY(_FILE) or restic_repo in config. Local repos: newest file in snapshots/ (no password needed).
 fn restic() -> Option<(&'static str, Option<u64>, String)> {
     let repo = std::env::var("RESTIC_REPOSITORY")
         .ok()
+        .or_else(|| config::get().restic_repo.clone())
         .or_else(|| fs::read_to_string(std::env::var_os("RESTIC_REPOSITORY_FILE")?).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())?;
@@ -120,10 +139,12 @@ fn restic() -> Option<(&'static str, Option<u64>, String)> {
         return Some(("restic", newest_mtime(&dir.join("snapshots")), String::new()));
     }
     let has_pw = ["RESTIC_PASSWORD", "RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND"].iter().any(|k| std::env::var_os(k).is_some());
-    let list = has_pw.then(|| run("timeout", &["30", "restic", "snapshots", "--json", "--no-lock"])).flatten();
-    Some(match list {
+    if !has_pw {
+        return Some(("restic", None, format!("{SKIP}remote repository needs RESTIC_PASSWORD_FILE or RESTIC_PASSWORD_COMMAND in the environment")));
+    }
+    Some(match run("timeout", &["30", "restic", "-r", &repo, "snapshots", "--json", "--no-lock"]) {
         Some(j) => ("restic", newest(&serde_json::from_str(&j).unwrap_or_default(), "time").and_then(|t| epoch(&t)), String::new()),
-        None => ("restic", None, "repository not reachable (offline, or no password in the environment)".into()),
+        None => ("restic", None, "repository not reachable (offline?)".into()),
     })
 }
 
@@ -136,12 +157,12 @@ fn borg(home: &Path) -> Option<(&'static str, Option<u64>, String)> {
         let note = if t.is_none() { "borgmatic list failed (repository offline, or config needs root)" } else { "" };
         return Some(("borgmatic", t, note.into()));
     }
-    let repo = std::env::var("BORG_REPO").ok().filter(|s| !s.is_empty())?;
+    let repo = std::env::var("BORG_REPO").ok().or_else(|| config::get().borg_repo.clone()).filter(|s| !s.is_empty())?;
     if let Some(dir) = local_repo(&repo) {
         let t = fs::read_dir(&dir).ok().map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("index.")).filter_map(|e| mtime(&e.path())).max());
         return Some(("borg", t.flatten(), String::new()));
     }
-    let j = run("timeout", &["30", "borg", "list", "--last", "1", "--json"]);
+    let j = run("timeout", &["30", "borg", "list", "--last", "1", "--json", &repo]);
     Some(match j.and_then(|j| newest(&serde_json::from_str(&j).ok()?, "time")).and_then(|t| epoch(&t)) {
         Some(t) => ("borg", Some(t), String::new()),
         None => ("borg", None, "repository not reachable (offline, or no passphrase in the environment)".into()),
@@ -179,7 +200,7 @@ pub fn backup() -> Vec<Finding> {
     let found = backups();
     if found.is_empty() {
         return vec![Finding::new("backup", Severity::Warn, "No backups detected")
-            .detail("Checked Timeshift, Kopia, restic ($RESTIC_REPOSITORY), borg ($BORG_REPO or borgmatic), snapper and Déjà Dup. Something else? Add a checks.d plugin, then `sysdoctor ignore \"no backups\"`.")];
+            .detail("Checked Timeshift, Kopia, restic ($RESTIC_REPOSITORY or restic_repo in config.toml), borg ($BORG_REPO, borg_repo or borgmatic), snapper and Déjà Dup. Something else? Add a checks.d plugin, then `sysdoctor ignore \"no backups\"`.")];
     }
     found
         .into_iter()
@@ -193,7 +214,10 @@ pub fn backup() -> Vec<Finding> {
                 };
                 f.detail(note)
             }
-            None => Finding::new("backup", Severity::Warn, format!("{tool}: no snapshot found")).detail(note),
+            None => match note.strip_prefix(SKIP) {
+                Some(why) => Finding::skipped("backup", format!("{tool}: {why}")),
+                None => Finding::new("backup", Severity::Warn, format!("{tool}: no snapshot found")).detail(note),
+            },
         })
         .collect()
 }
@@ -222,7 +246,10 @@ fn error_patterns(boot: &str) -> Option<HashMap<String, usize>> {
 }
 
 pub fn journal_digest() -> Vec<Finding> {
-    let Some(cur) = error_patterns("0") else { return vec![Finding::skipped("journal-digest", "journalctl unavailable")] };
+    let Some(mut cur) = error_patterns("0") else { return vec![Finding::skipped("journal-digest", "journalctl unavailable")] };
+    // "journal:<text>" in the ignore list mutes one noisy error pattern, not the whole check
+    let muted: Vec<String> = config::ignores().iter().filter_map(|p| p.strip_prefix("journal:").map(|t| t.trim().to_string())).collect();
+    cur.retain(|k, _| !muted.iter().any(|m| k.to_lowercase().contains(m.as_str())));
     if cur.is_empty() {
         return vec![Finding::ok("journal-digest", "No errors logged this boot")];
     }
@@ -247,23 +274,34 @@ pub fn journal_digest() -> Vec<Finding> {
         None => format!("{} error patterns this boot", cur.len()),
     };
     let sev = if new > 0 { Severity::Warn } else { Severity::Ok };
+    let detail = format!("{detail}\nMute one pattern: sysdoctor ignore \"journal:<part of the message>\"");
     vec![Finding::new("journal-digest", sev, title).detail(detail).cmd("journalctl -b -p err")]
 }
 
 // ---- hardware ----
 
+/// Share of time (%) the CPUs spent thermally throttled since boot: summed per-CPU throttle
+/// time over (CPUs x uptime). Event counts aren't comparable: some laptops log millions of
+/// sub-millisecond events under normal load.
+fn throttle_share(total_ms: u64, cpus: u64, uptime_s: f64) -> f64 {
+    if cpus == 0 || uptime_s <= 0.0 { 0.0 } else { total_ms as f64 / 1000.0 / (cpus as f64 * uptime_s) * 100.0 }
+}
+
+/// Needs core_throttle_total_time_ms (Linux 5.18+); silent on older kernels.
 pub fn throttling() -> Vec<Finding> {
-    let total: u64 = fs::read_dir("/sys/devices/system/cpu")
+    let times: Vec<u64> = fs::read_dir("/sys/devices/system/cpu")
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| fs::read_to_string(e.path().join("thermal_throttle/core_throttle_count")).ok())
-        .filter_map(|s| s.trim().parse::<u64>().ok())
-        .sum();
-    // ponytail: fixed threshold; a few throttle events under load are normal. Rate per hour if this is noisy.
-    if total >= 100 {
-        vec![Finding::new("throttle", Severity::Warn, format!("CPU thermal throttling: {total} events since boot"))
-            .detail("Check fans, dust, and thermal paste. `sensors` shows temperatures.")]
+        .filter_map(|e| fs::read_to_string(e.path().join("thermal_throttle/core_throttle_total_time_ms")).ok())
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let uptime: f64 = fs::read_to_string("/proc/uptime").ok().and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
+    let share = throttle_share(times.iter().sum(), times.len() as u64, uptime);
+    // ponytail: averaged since boot, so a hot hour after days idle barely shows; a rolling window would need state
+    if share >= 5.0 {
+        vec![Finding::new("throttle", Severity::Warn, format!("CPU thermally throttled {share:.0}% of the time since boot"))
+            .detail("The CPU slows itself down to cool off. Check fans, dust, and thermal paste. `sensors` shows temperatures.")]
     } else {
         vec![]
     }
@@ -289,14 +327,53 @@ pub fn memory_pressure() -> Vec<Finding> {
     }
 }
 
-pub fn firmware() -> Vec<Finding> {
-    let Some(log) = run_any("journalctl", &["-k", "-b", "-o", "cat", "--no-pager", "-g", "firmware"]) else { return vec![] };
+/// Firmware files that failed to load for a device that never loaded any firmware. Drivers like
+/// iwlwifi try several versions newest first, so a failure followed by success is normal.
+fn missing_firmware(log: &str) -> Vec<&str> {
+    const MARK: &str = "Direct firmware load for ";
+    let device = |l: &'_ str| l.split(MARK).next().unwrap_or("").trim().to_string();
+    let loaded: std::collections::HashSet<String> = log
+        .lines()
+        .filter(|l| !l.contains(MARK) && !l.contains("failed") && !l.to_lowercase().contains("error"))
+        .map(|l| l.split(": ").take(2).collect::<Vec<_>>().join(": "))
+        .collect();
     let mut missing: Vec<&str> = log
         .lines()
-        .filter_map(|l| l.split("Direct firmware load for ").nth(1)?.split(" failed").next())
+        .filter(|l| {
+            let d = device(l);
+            d.is_empty() || !loaded.iter().any(|ok| ok.starts_with(d.trim_end_matches(':')))
+        })
+        .filter_map(|l| l.split(MARK).nth(1)?.split(" failed").next())
         .collect();
     missing.sort();
     missing.dedup();
+    missing
+}
+
+/// kB value of a /proc/meminfo field.
+pub fn meminfo(key: &str) -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.split_whitespace().next()?.parse().ok())
+}
+
+pub fn swap() -> Vec<Finding> {
+    let (Some(total), Some(free)) = (meminfo("SwapTotal"), meminfo("SwapFree")) else { return vec![] };
+    if total == 0 {
+        return vec![Finding::ok("swap", "No swap configured")];
+    }
+    let used = (total - free) as f64 * 100.0 / total as f64;
+    if used >= 80.0 {
+        vec![Finding::new("swap", Severity::Warn, format!("Swap {used:.0}% used"))
+            .detail(format!("{} of {} in use. The system slows down and the OOM killer is close.", crate::finding::human((total - free) << 10), crate::finding::human(total << 10)))
+            .cmd("ps -eo pid,rss,comm --sort=-rss | head")]
+    } else {
+        vec![Finding::ok("swap", format!("Swap {used:.0}% used"))]
+    }
+}
+
+pub fn firmware() -> Vec<Finding> {
+    let Some(log) = run_any("journalctl", &["-k", "-b", "-o", "cat", "--no-pager", "-g", "firmware"]) else { return vec![] };
+    let missing = missing_firmware(&log);
     if missing.is_empty() {
         return vec![];
     }
@@ -356,10 +433,26 @@ mod tests {
     }
 
     #[test]
+    fn firmware_retries_are_not_missing() {
+        let log = "iwlwifi 0000:00:14.3: Direct firmware load for iwlwifi-so-a0-gf-a0-89.ucode failed with error -2\n\
+                   iwlwifi 0000:00:14.3: loaded firmware version 86.fb5c9aeb.0 so-a0-gf-a0-86.ucode op_mode iwlmvm\n\
+                   bluetooth hci0: Direct firmware load for qca/rampatch.bin failed with error -2\n";
+        assert_eq!(missing_firmware(log), ["qca/rampatch.bin"]);
+    }
+
+    #[test]
     fn crash_grouping() {
         let j = r#"[{"exe":"/usr/bin/a","sig":11},{"exe":"/usr/bin/b"},{"exe":"/usr/bin/a"},{"pid":1}]"#;
         assert_eq!(crash_counts(j), vec![("/usr/bin/a".to_string(), 2)]);
         assert!(crash_counts("").is_empty());
+    }
+
+    #[test]
+    fn throttle_math() {
+        // 16 CPUs, ~139h up, 1558s throttled each: 0.3%, not a problem
+        assert!((throttle_share(1_558_187 * 16, 16, 501_862.0) - 0.31).abs() < 0.01);
+        assert_eq!(throttle_share(5_000, 2, 100.0), 2.5);
+        assert_eq!(throttle_share(1, 0, 100.0), 0.0);
     }
 
     #[test]
