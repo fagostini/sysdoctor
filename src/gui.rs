@@ -13,7 +13,7 @@ type Cleanups = fn() -> Vec<Finding>;
 
 pub const APP_ID: &str = "io.github.sysdoctor";
 
-const CSS: &str = ".crit { color: #e01b24; } .warn { color: #e5a50a; } .ok { color: #2ec27e; } .title { font-weight: bold; } .cmd { font-family: monospace; background: alpha(currentColor, 0.08); border: 1px solid alpha(currentColor, 0.15); border-radius: 6px; padding: 6px 8px; } .ignored { opacity: 0.6; } checkbutton check:not(:checked) { outline: 1px solid alpha(currentColor, 0.55); outline-offset: -2px; border-radius: 3px; } .caption { font-size: smaller; font-weight: bold; opacity: 0.7; }";
+const CSS: &str = ".crit { color: #e01b24; } .warn { color: #e5a50a; } .ok { color: #2ec27e; } .title { font-weight: bold; } .cmd { font-family: monospace; background: alpha(currentColor, 0.08); border: 1px solid alpha(currentColor, 0.15); border-radius: 6px; padding: 6px 8px; } .copyable { padding-right: 36px; } .copy { min-height: 0; min-width: 0; padding: 3px; margin: 3px 4px; } .ignored { opacity: 0.6; } checkbutton check:not(:checked) { outline: 1px solid alpha(currentColor, 0.55); outline-offset: -2px; border-radius: 3px; } .caption { font-size: smaller; font-weight: bold; opacity: 0.7; }";
 
 #[derive(Clone)]
 struct Ui {
@@ -335,7 +335,26 @@ impl Ui {
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
             l.set_tooltip_text(Some(&code));
             body.append(&cap);
-            body.append(&l);
+            if let Some(Fix::Command(c)) = &f.fix {
+                // copy button in the box's corner so the command can be run by hand in a terminal
+                let copy = gtk::Button::from_icon_name("edit-copy-symbolic");
+                copy.add_css_class("flat");
+                copy.add_css_class("copy");
+                copy.set_tooltip_text(Some("Copy command"));
+                copy.set_halign(gtk::Align::End);
+                copy.set_valign(gtk::Align::Start);
+                let (c, status) = (c.clone(), self.status.clone());
+                copy.connect_clicked(move |b| {
+                    b.clipboard().set_text(&c);
+                    status.set_text("Command copied to clipboard");
+                });
+                l.add_css_class("copyable");
+                let o = gtk::Overlay::builder().child(&l).build();
+                o.add_overlay(&copy);
+                body.append(&o);
+            } else {
+                body.append(&l);
+            }
             if let Some(p) = perm {
                 let set = move |p: &gtk::CheckButton| cap.set_text(if p.is_active() { "Deletes permanently" } else { "Moves to trash" });
                 set(p);
