@@ -79,6 +79,8 @@ enum Cmd {
         #[arg(long, requires = "pattern")]
         remove: bool,
     },
+    /// Hide current problems matching PATTERN until they clear and come back (journal digest: until new errors)
+    Dismiss { pattern: String },
     /// Show effective configuration and where to override it
     Config,
     /// Status icon in the panel tray, refreshed every 15 minutes
@@ -310,6 +312,20 @@ fn main() -> ExitCode {
             Ok(false) => fail("ignore", format!("\"{p}\" is not in the ignore list")),
             Err(e) => fail("ignore", e),
         },
+        Cmd::Dismiss { pattern } => {
+            let pats = [pattern.to_lowercase()];
+            let hit: Vec<Finding> = checks().0.into_iter().filter(|f| f.severity != Severity::Ok && config::is_ignored(f, &pats)).collect();
+            if hit.is_empty() {
+                return fail("dismiss", format!("no current problem matches \"{pattern}\""));
+            }
+            for f in &hit {
+                if let Err(e) = config::dismiss(f) {
+                    return fail("dismiss", e);
+                }
+                println!("Hidden until it happens again: {}", f.title);
+            }
+            ExitCode::SUCCESS
+        }
         Cmd::Config if cli.json => {
             println!("{}", serde_json::to_string_pretty(config::get()).unwrap_or_default());
             ExitCode::SUCCESS

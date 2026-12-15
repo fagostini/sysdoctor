@@ -334,7 +334,7 @@ pub fn install() -> io::Result<()> {
     fs::write(
         &file,
         format!(
-            "[Desktop Entry]\nType=Application\nName=sysdoctor\nComment=System health status icon\nExec={} tray\nIcon=utilities-system-monitor\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=sysdoctor\nComment=System health status icon\nExec={} tray\nIcon=sysdoctor\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
             desktop_quote(&exe.to_string_lossy())
         ),
     )?;

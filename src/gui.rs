@@ -83,7 +83,9 @@ fn build(app: &gtk::Application, checks: Checks, cleanups: Cleanups) {
         gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
     let window = gtk::ApplicationWindow::builder().application(app).title("sysdoctor").default_width(780).default_height(680).build();
-    window.set_icon_name(Some("utilities-system-monitor"));
+    // The deb ships the heart as hicolor "sysdoctor"; a bare `cargo install` has no icon files.
+    let themed = gtk::gdk::Display::default().is_some_and(|d| gtk::IconTheme::for_display(&d).has_icon("sysdoctor"));
+    window.set_icon_name(Some(if themed { "sysdoctor" } else { "utilities-system-monitor" }));
 
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh.set_tooltip_text(Some("Check again"));
@@ -387,6 +389,18 @@ impl Ui {
             });
             pick.append(&b);
         }
+        let b = gtk::Button::with_label("Hide until it happens again");
+        b.add_css_class("flat");
+        b.set_tooltip_text(Some(if f.id == "journal-digest" { "Only errors logged from now on will count" } else { "Shows again once it clears and comes back, or gets worse" }));
+        let (ui, p, f) = (self.clone(), pop.clone(), f.clone());
+        b.connect_clicked(move |_| {
+            p.popdown();
+            match config::dismiss(&f) {
+                Ok(()) => ui.reload(),
+                Err(e) => ui.status.set_text(&format!("hide failed: {e}")),
+            }
+        });
+        pick.append(&b);
         gtk::MenuButton::builder().label("Ignore").popover(&pop).valign(gtk::Align::Center).build()
     }
 
