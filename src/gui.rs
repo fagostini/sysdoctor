@@ -83,7 +83,9 @@ fn build(app: &gtk::Application, checks: Checks, cleanups: Cleanups) {
         gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
     let window = gtk::ApplicationWindow::builder().application(app).title("sysdoctor").default_width(780).default_height(680).build();
-    window.set_icon_name(Some("utilities-system-monitor"));
+    // The deb ships the heart as hicolor "sysdoctor"; a bare `cargo install` has no icon files.
+    let themed = gtk::gdk::Display::default().is_some_and(|d| gtk::IconTheme::for_display(&d).has_icon("sysdoctor"));
+    window.set_icon_name(Some(if themed { "sysdoctor" } else { "utilities-system-monitor" }));
 
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh.set_tooltip_text(Some("Check again"));

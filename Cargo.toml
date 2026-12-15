@@ -42,6 +42,7 @@ assets = [
     ["target/release/sysdoctor", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/sysdoctor/", "644"],
     ["assets/sysdoctor.desktop", "usr/share/applications/", "644"],
+    ["assets/sysdoctor.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
     ["target/assets/sysdoctor.1", "usr/share/man/man1/", "644"],
     ["target/assets/sysdoctor.bash", "usr/share/bash-completion/completions/sysdoctor", "644"],
     ["target/assets/_sysdoctor", "usr/share/zsh/vendor-completions/", "644"],
