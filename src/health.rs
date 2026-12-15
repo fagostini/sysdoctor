@@ -232,9 +232,12 @@ fn normalize(msg: &str) -> String {
         .join(" ")
 }
 
-/// Error-priority journal entries for a boot, grouped: pattern -> count.
-fn error_patterns(boot: &str) -> Option<HashMap<String, usize>> {
-    let out = run("journalctl", &["-b", boot, "-p", "err", "-n", "5000", "--no-pager", "-o", "json", "--output-fields=MESSAGE,SYSLOG_IDENTIFIER"])?;
+/// Error-priority journal entries for a boot (optionally only after a unix time), grouped: pattern -> count.
+fn error_patterns(boot: &str, since: Option<u64>) -> Option<HashMap<String, usize>> {
+    let since = since.map(|t| format!("--since=@{t}"));
+    let mut args = vec!["-b", boot, "-p", "err", "-n", "5000", "--no-pager", "-o", "json", "--output-fields=MESSAGE,SYSLOG_IDENTIFIER"];
+    args.extend(since.as_deref());
+    let out = run("journalctl", &args)?;
     let mut m = HashMap::new();
     for l in out.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
@@ -246,14 +249,16 @@ fn error_patterns(boot: &str) -> Option<HashMap<String, usize>> {
 }
 
 pub fn journal_digest() -> Vec<Finding> {
-    let Some(mut cur) = error_patterns("0") else { return vec![Finding::skipped("journal-digest", "journalctl unavailable")] };
+    // "Hide until it happens again": only errors logged after that count (a dismissal before this boot changes nothing)
+    let since = config::journal_dismissed_at();
+    let Some(mut cur) = error_patterns("0", since) else { return vec![Finding::skipped("journal-digest", "journalctl unavailable")] };
     // "journal:<text>" in the ignore list mutes one noisy error pattern, not the whole check
     let muted: Vec<String> = config::ignores().iter().filter_map(|p| p.strip_prefix("journal:").map(|t| t.trim().to_string())).collect();
     cur.retain(|k, _| !muted.iter().any(|m| k.to_lowercase().contains(m.as_str())));
     if cur.is_empty() {
-        return vec![Finding::ok("journal-digest", "No errors logged this boot")];
+        return vec![Finding::ok("journal-digest", if since.is_some() { "No new errors logged since they were hidden" } else { "No errors logged this boot" })];
     }
-    let prev: Option<HashSet<String>> = error_patterns("-1").map(|m| m.into_keys().collect());
+    let prev: Option<HashSet<String>> = error_patterns("-1", None).map(|m| m.into_keys().collect());
     let is_new = |k: &String| prev.as_ref().is_some_and(|p| !p.contains(k));
     let new = cur.keys().filter(|k| is_new(k)).count();
     let mut top: Vec<(&String, &usize)> = cur.iter().collect();

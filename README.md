@@ -326,6 +326,15 @@ The window's **Ignore** button adds `id:<the finding's id>`, so it mutes that wh
 
 One noisy line in the system log error summary can be muted without muting the whole check: `sysdoctor ignore "journal:dhcpcd is not running"` hides error patterns containing that text.
 
+To hide a problem only until it happens again, use the window's **Ignore → Hide until it happens again**, or:
+
+```sh
+sysdoctor dismiss "failed"     # current problems whose id or title contains "failed"
+sysdoctor dismiss journal      # every error logged so far; only newer ones count
+```
+
+A hidden problem stays hidden while it lasts. Once a check run no longer finds it, it is forgotten, so it shows (and notifies) again if it comes back, and it shows at once if it gets worse (warning to critical). For the system log summary, everything logged up to that moment is hidden and only errors logged afterwards count. **Stop ignoring** in the window undoes it.
+
 ### `--json`
 
 `check`, `clean` and `startup` accept `--json` and print a list of findings:

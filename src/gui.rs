@@ -389,6 +389,18 @@ impl Ui {
             });
             pick.append(&b);
         }
+        let b = gtk::Button::with_label("Hide until it happens again");
+        b.add_css_class("flat");
+        b.set_tooltip_text(Some(if f.id == "journal-digest" { "Only errors logged from now on will count" } else { "Shows again once it clears and comes back, or gets worse" }));
+        let (ui, p, f) = (self.clone(), pop.clone(), f.clone());
+        b.connect_clicked(move |_| {
+            p.popdown();
+            match config::dismiss(&f) {
+                Ok(()) => ui.reload(),
+                Err(e) => ui.status.set_text(&format!("hide failed: {e}")),
+            }
+        });
+        pick.append(&b);
         gtk::MenuButton::builder().label("Ignore").popover(&pop).valign(gtk::Align::Center).build()
     }
 
